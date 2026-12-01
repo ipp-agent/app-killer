@@ -1,0 +1,183 @@
+package com.appkiller.ui
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.appkiller.alarm.TaskScheduler
+import com.appkiller.data.AppRepository
+import com.appkiller.data.RunningApp
+import com.appkiller.data.ScheduledTask
+import com.appkiller.data.TaskStore
+import com.appkiller.data.TaskType
+import com.appkiller.shizuku.ShizukuManager
+import com.appkiller.shizuku.ShizukuShell
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+data class UiState(
+    val runningApps: List<RunningApp> = emptyList(),
+    val tasks: List<ScheduledTask> = emptyList(),
+    val loading: Boolean = false,
+    val query: String = "",
+    val showSystemApps: Boolean = true,
+    val exactAlarmAllowed: Boolean = true,
+    val hasLoaded: Boolean = false,
+    val message: String? = null
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val repository = AppRepository(appContext)
+    private val store = TaskStore.get(appContext)
+
+    private val _ui = MutableStateFlow(UiState())
+    val ui: StateFlow<UiState> = _ui.asStateFlow()
+
+    private var permissionGrantedBefore = false
+
+    init {
+        ShizukuManager.init(appContext)
+        _ui.update {
+            it.copy(
+                tasks = store.getAll(),
+                exactAlarmAllowed = TaskScheduler.canScheduleExactAlarms(appContext)
+            )
+        }
+        viewModelScope.launch {
+            ShizukuManager.state.collect { state ->
+                val newlyGranted = state.permissionGranted && !permissionGrantedBefore
+                permissionGrantedBefore = state.permissionGranted
+                if (newlyGranted) refreshApps()
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { TaskScheduler.rescheduleAll(appContext) }
+        }
+    }
+
+    fun onResume() {
+        _ui.update {
+            it.copy(
+                tasks = store.getAll(),
+                exactAlarmAllowed = TaskScheduler.canScheduleExactAlarms(appContext)
+            )
+        }
+    }
+
+    fun requestShizukuPermission() {
+        if (!ShizukuManager.requestPermission()) {
+            _ui.update { it.copy(message = "Shizuku 服务未运行，请先启动 Shizuku") }
+        }
+    }
+
+    fun refreshApps() {
+        ShizukuManager.refresh()
+        if (!ShizukuManager.state.value.permissionGranted) {
+            _ui.update { it.copy(runningApps = emptyList(), loading = false, hasLoaded = false) }
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(loading = true) }
+            val result = runCatching {
+                withContext(Dispatchers.IO) { repository.loadRunningApps() }
+            }
+            if (result.isSuccess) {
+                _ui.update {
+                    it.copy(
+                        runningApps = result.getOrDefault(emptyList()),
+                        loading = false,
+                        hasLoaded = true
+                    )
+                }
+            } else {
+                _ui.update {
+                    it.copy(
+                        loading = false,
+                        message = "读取运行应用失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun killApp(app: RunningApp) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!ShizukuShell.hasPermission()) {
+                        throw IllegalStateException("未获得 Shizuku 授权")
+                    }
+                    val shellResult = ShizukuShell.exec("am force-stop ${app.packageName}")
+                    if (!shellResult.success) {
+                        throw IllegalStateException(
+                            shellResult.combined.ifBlank { "退出码 ${shellResult.exitCode}" }
+                        )
+                    }
+                }
+            }
+            if (result.isSuccess) {
+                _ui.update { it.copy(message = "已关闭 ${app.label}") }
+                delay(700L)
+                refreshApps()
+            } else {
+                _ui.update {
+                    it.copy(message = "关闭 ${app.label} 失败：${result.exceptionOrNull()?.message}")
+                }
+            }
+        }
+    }
+
+    fun createTask(app: RunningApp, type: TaskType, minutes: Long, hour: Int, minute: Int) {
+        val now = System.currentTimeMillis()
+        val triggerAt = when (type) {
+            TaskType.ONCE -> now + minutes * 60_000L
+            TaskType.DAILY -> TaskScheduler.nextDailyTrigger(hour, minute, now)
+        }
+        val task = ScheduledTask(
+            id = store.nextId(),
+            packageName = app.packageName,
+            label = app.label,
+            type = type,
+            triggerAt = triggerAt,
+            hour = hour,
+            minute = minute,
+            createdAt = now
+        )
+        store.upsert(task)
+        val exactScheduled = TaskScheduler.schedule(appContext, task)
+        _ui.update {
+            it.copy(
+                tasks = store.getAll(),
+                exactAlarmAllowed = TaskScheduler.canScheduleExactAlarms(appContext),
+                message = if (exactScheduled) {
+                    "已添加定时任务"
+                } else {
+                    "已添加任务；系统未授予精确闹钟权限，触发时间可能延迟"
+                }
+            )
+        }
+    }
+
+    fun cancelTask(task: ScheduledTask) {
+        TaskScheduler.cancel(appContext, task.id)
+        store.remove(task.id)
+        _ui.update {
+            it.copy(tasks = store.getAll(), message = "已取消 ${task.label} 的定时任务")
+        }
+    }
+
+    fun setQuery(query: String) = _ui.update { it.copy(query = query) }
+
+    fun setShowSystemApps(show: Boolean) = _ui.update { it.copy(showSystemApps = show) }
+
+    fun consumeMessage() = _ui.update { it.copy(message = null) }
+
+    fun openExactAlarmSettings() = TaskScheduler.openExactAlarmSettings(appContext)
+}

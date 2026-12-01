@@ -1,0 +1,206 @@
+# 进程猎手（AppKiller）
+
+一个基于 [Shizuku](https://shizuku.rikka.app/) 的 Android 工具应用：查看当前正在运行的第三方应用、一键强制停止、按"X 分钟后"或"每天固定时间"自动关闭应用。
+
+技术栈：Kotlin + Jetpack Compose（Material 3），`minSdk 26`，`targetSdk 34`，AGP 8.5.2 / Gradle 8.7 / Kotlin 2.0.21。
+
+> 普通应用在 Android 6+ 上无法通过 `getRunningAppProcesses` 获取其它应用的进程，也无法 `force-stop` 其它应用。本应用通过 Shizuku 以 ADB shell（或 root）身份执行 `ps` 与 `am force-stop` 来实现这些能力，因此**必须先安装并启动 Shizuku 并授权**。
+
+---
+
+## 功能
+
+- **运行中应用列表**：通过 Shizuku 执行 `ps -A` 获取进程，再用 `PackageManager` 映射包名、应用名、图标；排除自身；系统应用保留并显示"系统"标记。
+- **搜索过滤**：按应用名或包名过滤；可开关"显示系统应用"。
+- **一键强杀**：列表每项提供"关闭"按钮，通过 Shizuku 执行 `am force-stop <包名>`，执行后自动刷新列表并用 Snackbar 提示结果。
+- **定时关闭**：
+  - 单次：N 分钟后关闭（1 ～ 10080 分钟）；
+  - 每天：指定 `HH:mm` 每天关闭；
+  - `AlarmManager` + `BroadcastReceiver`（`setExactAndAllowWhileIdle`），Android 12+ 支持 `SCHEDULE_EXACT_ALARM` 精确闹钟授权，未授权时自动降级为 `setAndAllowWhileIdle`；
+  - 任务持久化在 `SharedPreferences`（JSON），进程被杀 / 设备重启不丢失；`BOOT_COMPLETED` 后自动重排闹钟；
+  - 独立的"定时任务"页可查看下次触发时间、类型并取消任务；
+  - 执行结果通过通知反馈（Android 13+ 需通知权限）。
+- **Shizuku 接入引导**：未安装 / 服务未运行 / 未授权 / 已授权四种状态 UI；支持请求权限、打开 Shizuku、跳转下载页；监听 binder 断开与重新收到，服务重启后自动重新绑定。
+
+---
+
+## 环境要求
+
+| 项目 | 要求 |
+| --- | --- |
+| 设备 | Android 8.0（API 26）及以上 |
+| Shizuku | 已安装并已启动服务（支持 Root / adb / Android 11+ 无线调试） |
+| 构建 | JDK 17+、Android SDK Platform 34、Android Studio Ladybug 或更新版本 |
+
+---
+
+## 构建步骤
+
+### Android Studio（推荐）
+
+1. `File → Open`，选择本目录（含 `settings.gradle.kts` 的根目录）。
+2. 等待 Gradle Sync 完成（首次会自动下载依赖；Android Studio 会生成 `local.properties` 指向本机 SDK）。
+3. 连接 Android 8.0+ 设备，点击 Run 即可；或 `Build → Build Bundle(s) / APK(s) → Build APK(s)` 生成 debug APK。
+
+### 命令行
+
+```bash
+# 需要 JDK 17+，并设置 ANDROID_HOME 或在根目录 local.properties 写入 sdk.dir
+./gradlew assembleDebug
+
+# 产物：app/build/outputs/apk/debug/app-debug.apk
+```
+
+`local.properties`（含本机 SDK 路径）已被 `.gitignore` 排除，请勿提交。
+
+### GitHub Actions 自动构建
+
+仓库包含 `.github/workflows/build-debug.yml`：
+
+- 触发方式：推送到 `main` 分支、提交 Pull Request、或手动 `workflow_dispatch`；
+- 流程：`ubuntu-latest` + JDK 17 + Android SDK 34 / build-tools 34.0.0 + Gradle 缓存，执行 `./gradlew assembleDebug`；
+- 产物：Actions 运行页面的 Artifacts 中下载 `appkiller-debug-apk`（即 `app-debug.apk`）。
+
+---
+
+## Shizuku 安装与授权
+
+### 1. 安装 Shizuku
+
+- Google Play 搜索 **Shizuku**；或
+- 官网下载：<https://shizuku.rikka.app/download/>；或
+- GitHub Releases：<https://github.com/RikkaApps/Shizuku/releases>。
+
+包名为 `moe.shizuku.privileged.api`。本应用启动时会检测是否已安装。
+
+### 2. 启动 Shizuku 服务
+
+- **已 Root**：打开 Shizuku → "通过 root 启动"。
+- **Android 11+（无 Root）**：开发者选项 → 开启"无线调试" → 在 Shizuku 内使用"无线调试"配对并启动。
+- **Android 10 及以下 / 无无线调试**：用 USB 连接电脑，执行：
+
+  ```bash
+  adb shell sh /storage/emulated/0/Android/data/moe.shizuku.privileged.api/start.sh
+  ```
+
+  （具体路径以 Shizuku 应用内"启动指南"为准。）
+
+> Shizuku 服务依赖 adb/root 进程存活。**设备每次重启后都需要重新启动 Shizuku 服务**（Root 模式下可在 Shizuku 设置中开启开机自启）。
+
+### 3. 在本应用中授权
+
+1. 打开「进程猎手」，顶部状态卡会显示 Shizuku 状态；
+2. 服务运行但未授权时，点击 **请求权限**；
+3. 在 Shizuku 弹出的授权对话框中点 **允许**；
+4. 状态卡变为"Shizuku 已连接，权限已授予"，列表自动加载。
+
+若误点"拒绝且不再询问"，请打开 Shizuku → 应用管理 → 找到"进程猎手" → 允许授权。Shizuku 服务重启或设备重启后，本应用会自动重新绑定 binder；权限被系统/Shizuku 撤销时需要重新授权。
+
+---
+
+## 使用说明
+
+1. **刷新列表**：右上角刷新按钮；授权成功后会自动加载一次。
+2. **搜索**：输入应用名或包名关键字；"显示系统应用"开关控制是否展示系统应用（带"系统"标记）。
+3. **立即关闭**：点击列表项右侧 **关闭**，执行 `am force-stop <包名>`，完成后自动刷新并提示结果。
+4. **创建定时任务**：点击 **定时**，选择：
+   - "N 分钟后关闭"：输入 1 ～ 10080 分钟；
+   - "每天固定时间关闭"：输入小时（0-23）与分钟（0-59）。
+5. **管理定时任务**：切到"定时任务"标签页，可查看类型、包名、下次触发时间，点击 **取消** 删除任务并撤销闹钟。
+6. **精确闹钟权限（Android 12+）**：任务页或创建任务弹窗会提示，点击 **去授权** 跳转系统"闹钟和提醒"权限页。未授权时任务仍会执行，但可能延迟数分钟。
+7. **通知权限（Android 13+）**：首次启动会请求；拒绝后任务仍会执行，但看不到结果通知（不影响功能）。
+
+---
+
+## 技术实现要点
+
+| 模块 | 说明 |
+| --- | --- |
+| Shizuku 接入 | `dev.rikka.shizuku:api:13.0.0` + `provider:13.0.0`，Manifest 中注册 `ShizukuProvider`（`${applicationId}.shizuku`），通过 `Shizuku.requestPermission()` 请求权限 |
+| 执行命令 | `Shizuku.newProcess(arrayOf("sh", "-c", cmd), null, null)`，以 shell uid 运行 `ps -A` / `am force-stop` |
+| 应用列表 | 解析 `ps -A` 最后一列进程名：`com.foo:service` 截断为 `com.foo`；非包名的进程名（如 `com.google.android.gms.persistent`）最多回退两段点分查找已安装包；再用 `PackageManager` 取名称/图标/系统标记 |
+| 定时 | `AlarmManager.setExactAndAllowWhileIdle`（未授权精确闹钟时 `setAndAllowWhileIdle`）；`BroadcastReceiver` + `goAsync()` 在后台线程执行；每日任务执行后重排下一天 |
+| 持久化 | `SharedPreferences` 中的 JSON 数组（任务列表 + 自增 ID），接收器写入使用 `commit()` |
+| 开机恢复 | `BootReceiver` 监听 `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` 重排全部任务 |
+| UI | 单 Activity + Compose：顶部状态卡、Tab（运行中应用 / 定时任务）、搜索、列表、创建任务对话框 |
+
+---
+
+## 项目结构
+
+```
+app-killer/
+├── .github/workflows/build-debug.yml   # GitHub Actions：构建 debug APK
+├── app/
+│   ├── build.gradle.kts
+│   ├── proguard-rules.pro
+│   └── src/main/
+│       ├── AndroidManifest.xml
+│       ├── java/com/appkiller/
+│       │   ├── App.kt                  # Application：通知渠道 + Shizuku 初始化
+│       │   ├── MainActivity.kt
+│       │   ├── alarm/
+│       │   │   ├── TaskScheduler.kt    # AlarmManager 封装、下次每日触发计算
+│       │   │   ├── TaskAlarmReceiver.kt
+│       │   │   ├── TaskExecutor.kt     # 到点执行 am force-stop + 通知 + 重排
+│       │   │   └── BootReceiver.kt
+│       │   ├── data/
+│       │   │   ├── AppRepository.kt    # ps 解析 + PackageManager 映射
+│       │   │   ├── RunningApp.kt
+│       │   │   ├── ScheduledTask.kt
+│       │   │   └── TaskStore.kt        # SharedPreferences JSON 持久化
+│       │   ├── notification/NotificationHelper.kt
+│       │   ├── shizuku/
+│       │   │   ├── ShizukuManager.kt   # binder 生命周期 + 权限状态
+│       │   │   └── ShizukuShell.kt     # 通过 Shizuku 执行 shell 命令
+│       │   └── ui/
+│       │       ├── MainScreen.kt       # Compose UI
+│       │       ├── MainViewModel.kt
+│       │       └── theme/Theme.kt
+│       └── res/                        # 图标、主题、字符串
+├── build.gradle.kts
+├── settings.gradle.kts
+├── gradle.properties
+├── gradle/wrapper/…                    # Gradle 8.7 wrapper
+├── gradlew / gradlew.bat
+└── README.md
+```
+
+---
+
+## 权限说明
+
+| 权限 | 用途 |
+| --- | --- |
+| `moe.shizuku.manager.permission.API_V23` | 接收 Shizuku binder / 请求 Shizuku 授权 |
+| `QUERY_ALL_PACKAGES` | Android 11+ 下查询全部已安装应用信息（列表映射、图标、名称） |
+| `SCHEDULE_EXACT_ALARM` | Android 12+ 精确定时；未授权时自动降级 |
+| `POST_NOTIFICATIONS` | Android 13+ 任务结果通知 |
+| `RECEIVE_BOOT_COMPLETED` | 重启后恢复定时任务 |
+
+本应用不声明 `INTERNET` 权限，不联网、不上传任何数据。
+
+---
+
+## 已知限制
+
+1. **`force-stop` 等价于系统"强行停止"**：会立即杀死应用全部进程，未保存的数据可能丢失，账号可能被登出，推送/同步会中断。请勿对重要应用随意使用。
+2. **部分应用杀不干净或会被自动拉起**：系统关键应用、带前台服务的应用、被系统/厂商自启动策略、JobScheduler、账户同步、推送服务拉起的应用，可能在强杀后重新启动；这是 Android 机制，不是本应用能保证的。
+3. **Shizuku 服务生命周期**：设备重启、adb/root 进程退出后 Shizuku 服务会停止，必须重新启动；服务重启后本应用会自动重新绑定 binder，但**定时任务在 Shizuku 未运行时无法执行**，会发送失败通知。每日任务会保留并顺延到下一次，单次任务执行后删除。
+4. **Doze / 省电策略**：未授予精确闹钟时使用 `setAndAllowWhileIdle`，可能延迟数分钟；即使授予，深度 Doze、厂商后台限制（MIUI/EMUI/ColorOS 等）仍可能延迟或拦截广播。建议在系统设置中关闭本应用的电池优化，并允许自启动/后台运行。
+5. **闹钟会被系统清除**：设备重启、应用被系统"强行停止"、应用更新都会清除已设置的 AlarmManager 闹钟。应用在开机、更新、下次打开时会自动重排；单次任务若在关机期间过期，会在开机后约 10 秒执行。
+6. **进程列表是启发式映射**：解析 `ps` 的进程名并回退匹配包名，个别进程名与包名不一致的进程可能被合并或漏掉；多用户 / 工作资料、隔离进程（isolated process）未单独处理，仅覆盖当前用户。
+7. **系统应用保留展示**：默认显示系统应用（可关闭开关），系统应用通常无法被杀或会立即重启，界面上仅作标记。
+8. **`QUERY_ALL_PACKAGES`**：这是应用商店敏感权限，本工程用于侧载/个人使用，不用于上架 Google Play。
+9. **未使用前台服务**：定时任务依赖 `BroadcastReceiver + goAsync()` 执行数秒级的强杀与通知；极端情况下（系统在广播处理期间杀进程）可能失败，但任务会保留/重排。
+10. **Shizuku API 版本**：使用 `13.0.0`（最后提供 `Shizuku.newProcess` 公开 API 的版本）；Shizuku 服务端向后兼容该 API。若未来升级到 API 14+，需改用 `transactRemote` / UserService 方案。
+11. **验证范围**：本工程在云端环境编写，未连接 Android 真机验证 Shizuku 实际授权、`am force-stop` 与定时触发行为；编译结果请查看仓库 Actions 页面（workflow 会构建 debug APK）。
+
+---
+
+## 常见问题
+
+- **点"请求权限"没有反应**：确认 Shizuku 服务已启动（状态卡不应显示"服务未运行"）；若曾在 Shizuku 中拒绝并勾选不再询问，请到 Shizuku → 应用管理里手动允许。
+- **列表为空**：确认已授权；尝试点击刷新；部分 ROM 的 `ps` 输出格式差异较大时可能解析不到，可在 Logcat 查看 `AppRepository` 相关错误。
+- **定时任务不执行**：检查 Shizuku 是否仍在运行、是否授予精确闹钟、是否关闭了本应用的电池优化；任务页会显示下次触发时间。
+- **重启后任务没执行**：确认已授予自启动/后台运行权限，且开机后 Shizuku 服务已重新启动。

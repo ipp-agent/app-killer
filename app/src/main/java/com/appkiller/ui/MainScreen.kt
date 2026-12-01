@@ -1,0 +1,663 @@
+package com.appkiller.ui
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.appkiller.data.RunningApp
+import com.appkiller.data.ScheduledTask
+import com.appkiller.data.TaskType
+import com.appkiller.shizuku.ShizukuManager
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+private val DATE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScreen(viewModel: MainViewModel) {
+    val ui by viewModel.ui.collectAsStateWithLifecycle()
+    val shizuku by ShizukuManager.state.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var scheduleTarget by remember { mutableStateOf<RunningApp?>(null) }
+    val context = LocalContext.current
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    LaunchedEffect(ui.message) {
+        val message = ui.message ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(message)
+        viewModel.consumeMessage()
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("进程猎手", fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    IconButton(onClick = {
+                        ShizukuManager.refresh()
+                        viewModel.refreshApps()
+                    }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新")
+                    }
+                }
+            )
+        },
+        snackbarHost = { SnackbarHost(snackbarHostState) }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            TabRow(selectedTabIndex = selectedTab) {
+                Tab(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    text = { Text("运行中应用") }
+                )
+                Tab(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("定时任务 (${ui.tasks.size})") }
+                )
+            }
+            if (selectedTab == 0) {
+                AppListTab(
+                    ui = ui,
+                    shizuku = shizuku,
+                    viewModel = viewModel,
+                    onSchedule = { scheduleTarget = it }
+                )
+            } else {
+                TaskListTab(ui = ui, viewModel = viewModel)
+            }
+        }
+    }
+
+    val target = scheduleTarget
+    if (target != null) {
+        ScheduleDialog(
+            app = target,
+            exactAlarmAllowed = ui.exactAlarmAllowed,
+            onRequestExactAlarm = { viewModel.openExactAlarmSettings() },
+            onDismiss = { scheduleTarget = null },
+            onConfirm = { type, minutes, hour, minute ->
+                viewModel.createTask(target, type, minutes, hour, minute)
+                scheduleTarget = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun AppListTab(
+    ui: UiState,
+    shizuku: ShizukuManager.State,
+    viewModel: MainViewModel,
+    onSchedule: (RunningApp) -> Unit
+) {
+    val filteredApps = remember(ui.runningApps, ui.query, ui.showSystemApps) {
+        val query = ui.query.trim().lowercase()
+        ui.runningApps.filter { app ->
+            (ui.showSystemApps || !app.isSystem) &&
+                (
+                    query.isEmpty() ||
+                        app.label.lowercase().contains(query) ||
+                        app.packageName.lowercase().contains(query)
+                    )
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        ShizukuStatusCard(shizuku = shizuku, viewModel = viewModel)
+        if (shizuku.permissionGranted) {
+            OutlinedTextField(
+                value = ui.query,
+                onValueChange = viewModel::setQuery,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                placeholder = { Text("搜索应用名或包名") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                singleLine = true
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("显示系统应用", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.width(8.dp))
+                Switch(checked = ui.showSystemApps, onCheckedChange = viewModel::setShowSystemApps)
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "运行中 ${ui.runningApps.size} 个",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            HorizontalDivider()
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                when {
+                    ui.loading -> Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+
+                    ui.runningApps.isEmpty() -> EmptyHint(
+                        if (ui.hasLoaded) {
+                            "当前没有检测到运行中的应用，试试刷新"
+                        } else {
+                            "点击右上角刷新获取运行中的应用"
+                        }
+                    )
+
+                    filteredApps.isEmpty() -> EmptyHint("没有匹配的应用")
+
+                    else -> LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(filteredApps, key = { it.packageName }) { app ->
+                            AppRow(
+                                app = app,
+                                onKill = { viewModel.killApp(app) },
+                                onSchedule = { onSchedule(app) }
+                            )
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        } else {
+            EmptyHint("获得 Shizuku 权限后，这里会显示正在运行的第三方应用")
+        }
+    }
+}
+
+@Composable
+private fun ShizukuStatusCard(shizuku: ShizukuManager.State, viewModel: MainViewModel) {
+    val context = LocalContext.current
+    val containerColor = if (shizuku.permissionGranted) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.errorContainer
+    }
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = containerColor)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            when {
+                shizuku.permissionGranted -> {
+                    Text("Shizuku 已连接，权限已授予", style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "可以通过 Shizuku 读取进程列表并执行强制停止。",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                !shizuku.binderAlive -> {
+                    Text("Shizuku 服务未运行", style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "1. 安装 Shizuku\n" +
+                            "2. 通过 Root 或无线调试 / adb 启动 Shizuku 服务\n" +
+                            "3. 回到本页重新检测",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row {
+                        if (shizuku.shizukuInstalled) {
+                            Button(onClick = { ShizukuManager.openShizuku(context) }) {
+                                Text("打开 Shizuku")
+                            }
+                        } else {
+                            Button(onClick = { ShizukuManager.openDownloadPage(context) }) {
+                                Text("下载 Shizuku")
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(onClick = {
+                            ShizukuManager.refresh()
+                            viewModel.refreshApps()
+                        }) {
+                            Text("重新检测")
+                        }
+                    }
+                }
+
+                else -> {
+                    Text(
+                        if (shizuku.deniedPermanently) "Shizuku 权限被拒绝" else "尚未获得 Shizuku 授权",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        if (shizuku.deniedPermanently) {
+                            "请在 Shizuku 应用内找到本应用并允许授权，或再次请求权限。"
+                        } else {
+                            "授予权限后，本应用才能通过 Shizuku 读取进程并执行强杀。"
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row {
+                        Button(onClick = { viewModel.requestShizukuPermission() }) {
+                            Text("请求权限")
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(onClick = { ShizukuManager.openShizuku(context) }) {
+                            Text("打开 Shizuku")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AppRow(app: RunningApp, onKill: () -> Unit, onSchedule: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val icon = app.icon
+        if (icon != null) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            )
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = app.label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (app.isSystem) {
+                    Spacer(Modifier.width(6.dp))
+                    SystemBadge()
+                }
+            }
+            Text(
+                text = app.packageName,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "进程数 ${app.processCount}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Spacer(Modifier.width(4.dp))
+        TextButton(
+            onClick = onKill,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text("关闭", color = MaterialTheme.colorScheme.error)
+        }
+        TextButton(
+            onClick = onSchedule,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text("定时")
+        }
+    }
+}
+
+@Composable
+private fun SystemBadge() {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        shape = RoundedCornerShape(4.dp)
+    ) {
+        Text(
+            text = "系统",
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+        )
+    }
+}
+
+@Composable
+private fun TaskListTab(ui: UiState, viewModel: MainViewModel) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (!ui.exactAlarmAllowed) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text("未授予精确闹钟权限", style = MaterialTheme.typography.titleSmall)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "定时任务可能延迟数分钟执行。请在系统设置中允许“闹钟和提醒”。",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { viewModel.openExactAlarmSettings() }) {
+                        Text("去授权")
+                    }
+                }
+            }
+        }
+        if (ui.tasks.isEmpty()) {
+            EmptyHint("还没有定时任务。\n在“运行中应用”里点击“定时”即可创建。")
+        } else {
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                items(ui.tasks, key = { it.id }) { task ->
+                    TaskRow(task = task, onCancel = { viewModel.cancelTask(task) })
+                    HorizontalDivider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskRow(task: ScheduledTask, onCancel: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = task.label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                Spacer(Modifier.width(6.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    shape = RoundedCornerShape(4.dp)
+                ) {
+                    Text(
+                        text = if (task.type == TaskType.DAILY) "每天" else "单次",
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = task.packageName,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = describeTask(task),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        TextButton(
+            onClick = onCancel,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text("取消")
+        }
+    }
+}
+
+private fun describeTask(task: ScheduledTask): String {
+    val triggerText = Instant.ofEpochMilli(task.triggerAt)
+        .atZone(ZoneId.systemDefault())
+        .format(DATE_TIME_FORMATTER)
+    return when (task.type) {
+        TaskType.ONCE -> "将在 $triggerText 关闭（单次）"
+        TaskType.DAILY -> "每天 ${
+            String.format(Locale.US, "%02d:%02d", task.hour, task.minute)
+        } 关闭，下次 $triggerText"
+    }
+}
+
+@Composable
+private fun EmptyHint(text: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun ScheduleDialog(
+    app: RunningApp,
+    exactAlarmAllowed: Boolean,
+    onRequestExactAlarm: () -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: (TaskType, Long, Int, Int) -> Unit
+) {
+    var modeIndex by rememberSaveable { mutableIntStateOf(0) }
+    var minutesText by rememberSaveable { mutableStateOf("5") }
+    val initialTime = remember { LocalTime.now().plusHours(1) }
+    var hourText by rememberSaveable { mutableStateOf(initialTime.hour.toString()) }
+    var minuteText by rememberSaveable { mutableStateOf("0") }
+
+    val minutes = minutesText.toLongOrNull()
+    val hour = hourText.toIntOrNull()
+    val minute = minuteText.toIntOrNull()
+    val minutesValid = minutes != null && minutes in 1L..10_080L
+    val timeValid = hour != null && hour in 0..23 && minute != null && minute in 0..59
+    val valid = if (modeIndex == 0) minutesValid else timeValid
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("定时关闭 ${app.label}") },
+        text = {
+            Column {
+                Text(
+                    text = app.packageName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = modeIndex == 0, onClick = { modeIndex = 0 })
+                    Text("N 分钟后关闭")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = modeIndex == 1, onClick = { modeIndex = 1 })
+                    Text("每天固定时间关闭")
+                }
+                if (modeIndex == 0) {
+                    OutlinedTextField(
+                        value = minutesText,
+                        onValueChange = { value ->
+                            minutesText = value.filter { it.isDigit() }.take(5)
+                        },
+                        label = { Text("分钟数（1-10080）") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    Row {
+                        OutlinedTextField(
+                            value = hourText,
+                            onValueChange = { value ->
+                                hourText = value.filter { it.isDigit() }.take(2)
+                            },
+                            label = { Text("时 (0-23)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedTextField(
+                            value = minuteText,
+                            onValueChange = { value ->
+                                minuteText = value.filter { it.isDigit() }.take(2)
+                            },
+                            label = { Text("分 (0-59)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                if (!exactAlarmAllowed) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "系统未授权精确闹钟，任务可能延迟执行。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    TextButton(onClick = onRequestExactAlarm) {
+                        Text("去授权")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = valid,
+                onClick = {
+                    if (modeIndex == 0) {
+                        onConfirm(TaskType.ONCE, minutes ?: 5L, 0, 0)
+                    } else {
+                        onConfirm(TaskType.DAILY, 0L, hour ?: 0, minute ?: 0)
+                    }
+                }
+            ) {
+                Text("确定")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
+}
