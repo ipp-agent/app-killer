@@ -57,9 +57,8 @@
 
 仓库包含 `.github/workflows/build-debug.yml`：
 
-- 触发方式：推送到 `main` 分支、提交 Pull Request、或手动 `workflow_dispatch`；
-- 流程：`ubuntu-latest` + JDK 17 + Android SDK 34 / build-tools 34.0.0 + Gradle 缓存，执行 `./gradlew assembleDebug`；
-- 产物：Actions 运行页面的 Artifacts 中下载 `appkiller-debug-apk`（即 `app-debug.apk`）。
+- **Debug 构建**：推送到 `main` 分支、提交 Pull Request、或手动 `workflow_dispatch`（非 tag）时触发；流程为 `ubuntu-latest` + JDK 17 + Android SDK 34 / build-tools 34.0.0 + Gradle 缓存，执行 `./gradlew assembleDebug`；产物在 Actions 运行页面的 Artifacts 中下载 `appkiller-debug-apk`（即 `app-debug.apk`）。
+- **Release 发布**：推送 `v*` 标签（如 `git tag v1.0.0 && git push origin v1.0.0`）时触发；流程使用 Secrets `KEYSTORE_BASE64`、`KEYSTORE_PASSWORD`、`KEY_ALIAS`、`KEY_PASSWORD` 还原签名密钥并执行 `./gradlew assembleRelease`，随后自动创建与标签同名的 GitHub Release，并上传 `AppKiller-<tag>.apk`。
 
 ---
 
