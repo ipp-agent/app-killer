@@ -65,6 +65,12 @@ object ShizukuManager {
             shizukuInstalled = installed,
             deniedPermanently = denied
         )
+        // Keep the Shizuku UserService bound while permission is granted, and drop it otherwise.
+        if (granted && context != null) {
+            UserServiceClient.bind(context)
+        } else {
+            UserServiceClient.unbind()
+        }
     }
 
     /** Returns false when the Shizuku binder is not available (service not running / not installed). */

@@ -3,7 +3,6 @@ package com.appkiller.shizuku
 import android.content.pm.PackageManager
 import android.os.SystemClock
 import rikka.shizuku.Shizuku
-import java.util.concurrent.TimeUnit
 
 /**
  * Runs shell commands with the identity of the Shizuku service (ADB shell uid 2000, or root when
@@ -42,42 +41,15 @@ object ShizukuShell {
     }
 
     /**
-     * Executes [command] through `/system/bin/sh` as the Shizuku service user.
+     * Executes [command] through `/system/bin/sh` as the Shizuku service user, via a bound
+     * [UserService] process (the deprecated `Shizuku.newProcess` is no longer used because it
+     * hangs on current Shizuku server versions).
+     *
      * Call from a background thread: this performs blocking IPC.
      */
     fun exec(command: String, timeoutMs: Long = 20_000L): ShellResult {
         check(isBinderAlive()) { "Shizuku 服务未运行" }
         check(hasPermission()) { "未获得 Shizuku 授权" }
-
-        val process = Shizuku.newProcess(arrayOf("sh", "-c", command), null, null)
-        val stdout = StringBuilder()
-        val stderr = StringBuilder()
-        val stdoutReader = Thread {
-            runCatching {
-                process.inputStream.bufferedReader().use { reader -> stdout.append(reader.readText()) }
-            }
-        }
-        val stderrReader = Thread {
-            runCatching {
-                process.errorStream.bufferedReader().use { reader -> stderr.append(reader.readText()) }
-            }
-        }
-        stdoutReader.start()
-        stderrReader.start()
-        // Close the child's stdin so commands that read stdin receive EOF instead of hanging.
-        runCatching { process.outputStream.close() }
-
-        val finished = runCatching {
-            process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-        }.getOrDefault(false)
-        if (!finished) {
-            runCatching { process.destroy() }
-        }
-        runCatching { stdoutReader.join(1_000L) }
-        runCatching { stderrReader.join(1_000L) }
-
-        val timedOut = !finished
-        val exitCode = if (finished) runCatching { process.exitValue() }.getOrDefault(-1) else -1
-        return ShellResult(exitCode, stdout.toString(), stderr.toString(), timedOut)
+        return UserServiceClient.exec(command, timeoutMs)
     }
 }
