@@ -21,9 +21,8 @@ class AppRepository(private val context: Context) {
 
     @Suppress("DEPRECATION")
     fun loadRunningApps(): List<RunningApp> {
-        val processList = loadProcessList()
-        if (processList.isBlank()) throw IllegalStateException("无法读取进程列表（ps 输出为空）")
-        val processCounts = parseProcessCounts(processList)
+        val processNames = loadProcessNames()
+        val processCounts = countByPackage(processNames)
 
         val apps = ArrayList<RunningApp>(processCounts.size)
         processCounts.forEach { (packageName, processCount) ->
@@ -53,28 +52,91 @@ class AppRepository(private val context: Context) {
         )
     }
 
-    private fun loadProcessList(): String {
-        val psA = ShizukuShell.exec("ps -A")
-        if (psA.success && psA.stdout.isNotBlank()) return psA.stdout
-        val ps = ShizukuShell.exec("ps")
-        if (ps.success && ps.stdout.isNotBlank()) return ps.stdout
-        throw IllegalStateException(ps.combined.ifBlank { "ps 执行失败，退出码 ${ps.exitCode}" })
+    /**
+     * Enumerates running process names via Shizuku. `ps` output format varies across ROMs and
+     * some Shizuku setups hang on `ps`, so multiple strategies are tried in order and reading
+     * `/proc/<pid>/cmdline` directly is the fallback. Throws a message that lists every failed
+     * attempt so the real cause is visible instead of a bare "exit code -1".
+     */
+    private fun loadProcessNames(): List<String> {
+        data class Strategy(
+            val label: String,
+            val command: String,
+            val namesOnly: Boolean,
+            val timeoutMs: Long = 20_000L
+        )
+
+        val strategies = listOf(
+            Strategy("ps -A -o NAME", "ps -A -o NAME", namesOnly = true),
+            Strategy("ps -A", "ps -A", namesOnly = false),
+            Strategy("ps", "ps", namesOnly = false),
+            Strategy(
+                "/proc cmdline",
+                """cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n'""",
+                namesOnly = true,
+                timeoutMs = 25_000L
+            )
+        )
+
+        val errors = mutableListOf<String>()
+        for (strategy in strategies) {
+            val result = try {
+                ShizukuShell.exec(strategy.command, strategy.timeoutMs)
+            } catch (t: Throwable) {
+                errors.add("${strategy.label}: 异常 ${t.message}")
+                continue
+            }
+            if (result.success && result.stdout.isNotBlank()) {
+                val names = if (strategy.namesOnly) {
+                    parseNamesOnly(result.stdout)
+                } else {
+                    parseTable(result.stdout)
+                }
+                if (names.isNotEmpty()) return names
+                errors.add("${strategy.label}: 执行成功但无可解析进程名（输出 ${result.stdout.length} 字符）")
+            } else {
+                errors.add(describeFailure(strategy.label, result))
+            }
+        }
+        throw IllegalStateException(
+            "无法读取进程列表，以下方式均失败：\n" + errors.joinToString("\n")
+        )
     }
 
-    private fun parseProcessCounts(processList: String): Map<String, Int> {
-        val counts = HashMap<String, Int>()
-        processList.lineSequence().forEachIndexed { index, line ->
-            if (index == 0) return@forEachIndexed
+    /** Parses output where each line is already a process name (e.g. `ps -o NAME` or /proc/cmdline). */
+    private fun parseNamesOnly(stdout: String): List<String> =
+        stdout.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("[") }
+            .map { it.substringBefore(' ').substringBefore('\t').substringBefore(':') }
+            .filter { it.isNotEmpty() }
+            .toList()
+
+    /** Parses the classic `ps` table: skip the header row and take the last column as the process name. */
+    private fun parseTable(stdout: String): List<String> =
+        stdout.lineSequence().mapIndexedNotNull { index, line ->
+            if (index == 0) return@mapIndexedNotNull null
             val trimmed = line.trim()
-            if (trimmed.isEmpty()) return@forEachIndexed
-            val lastColumn = trimmed.split(WHITESPACE).lastOrNull() ?: return@forEachIndexed
-            if (lastColumn.startsWith("[")) return@forEachIndexed
-            val processName = lastColumn.substringBefore(':')
-            val packageName = resolvePackage(processName) ?: return@forEachIndexed
-            if (packageName == context.packageName) return@forEachIndexed
+            if (trimmed.isEmpty()) return@mapIndexedNotNull null
+            val lastColumn = trimmed.split(WHITESPACE).lastOrNull() ?: return@mapIndexedNotNull null
+            if (lastColumn.startsWith("[")) return@mapIndexedNotNull null
+            lastColumn.substringBefore(':').takeIf { it.isNotEmpty() }
+        }.toList()
+
+    private fun countByPackage(processNames: List<String>): Map<String, Int> {
+        val counts = HashMap<String, Int>()
+        for (name in processNames) {
+            val packageName = resolvePackage(name) ?: continue
+            if (packageName == context.packageName) continue
             counts[packageName] = (counts[packageName] ?: 0) + 1
         }
         return counts
+    }
+
+    private fun describeFailure(label: String, result: ShizukuShell.ShellResult): String {
+        val status = if (result.timedOut) "超时" else "exit=${result.exitCode}"
+        val output = result.combined.ifBlank { "(无输出)" }
+        return "$label: $status，输出：${output.take(160)}"
     }
 
     private fun resolvePackage(processName: String): String? {

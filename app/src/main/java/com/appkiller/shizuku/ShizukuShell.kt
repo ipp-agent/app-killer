@@ -11,7 +11,12 @@ import java.util.concurrent.TimeUnit
  */
 object ShizukuShell {
 
-    data class ShellResult(val exitCode: Int, val stdout: String, val stderr: String) {
+    data class ShellResult(
+        val exitCode: Int,
+        val stdout: String,
+        val stderr: String,
+        val timedOut: Boolean = false
+    ) {
         val success: Boolean get() = exitCode == 0
         val combined: String
             get() = listOf(stdout, stderr).filter { it.isNotBlank() }.joinToString("\n").trim()
@@ -59,6 +64,8 @@ object ShizukuShell {
         }
         stdoutReader.start()
         stderrReader.start()
+        // Close the child's stdin so commands that read stdin receive EOF instead of hanging.
+        runCatching { process.outputStream.close() }
 
         val finished = runCatching {
             process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
@@ -69,7 +76,8 @@ object ShizukuShell {
         runCatching { stdoutReader.join(1_000L) }
         runCatching { stderrReader.join(1_000L) }
 
+        val timedOut = !finished
         val exitCode = if (finished) runCatching { process.exitValue() }.getOrDefault(-1) else -1
-        return ShellResult(exitCode, stdout.toString(), stderr.toString())
+        return ShellResult(exitCode, stdout.toString(), stderr.toString(), timedOut)
     }
 }
