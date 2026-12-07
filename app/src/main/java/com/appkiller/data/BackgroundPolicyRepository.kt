@@ -27,12 +27,16 @@ class BackgroundPolicyRepository(private val context: Context) {
 
     /** Lists every installed app (except this one) with its current policy state. */
     fun loadApps(): List<ManagedApp> {
-        val restrictedPackages = queryBackgroundRestrictedPackages()
+        val installed = packageManager.getInstalledApplications(0)
+        val packagesByUid = installed
+            .groupBy { it.uid }
+            .mapValues { entry -> entry.value.map { it.packageName } }
+        val restrictedPackages = queryRestrictedPackages(packagesByUid)
         val unrestrictedPackages = queryUnrestrictedPackages()
         val restrictedDataUids = queryBackgroundDataRestrictedUids()
 
         val apps = ArrayList<ManagedApp>()
-        for (info in packageManager.getInstalledApplications(0)) {
+        for (info in installed) {
             if (info.packageName == context.packageName) continue
             val isSystem = (info.flags and
                 (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
@@ -62,12 +66,49 @@ class BackgroundPolicyRepository(private val context: Context) {
     }
 
     /** Returns null on success, or a human-readable error. */
-    fun setBackgroundMode(packageName: String, mode: BackgroundMode): String? {
-        val appOpMode = if (mode == BackgroundMode.RESTRICTED) "ignore" else "allow"
-        setBackgroundOp(packageName, appOpMode)?.let { return it }
+    fun setBackgroundMode(packageName: String, mode: BackgroundMode): String? = when (mode) {
+        BackgroundMode.RESTRICTED -> restrictBackground(packageName)
+        BackgroundMode.DEFAULT -> allowBackground(packageName, whitelist = false)
+        BackgroundMode.UNRESTRICTED -> allowBackground(packageName, whitelist = true)
+    }
 
-        val whitelistError = setUnrestricted(packageName, mode == BackgroundMode.UNRESTRICTED)
-        return whitelistError?.let { "后台活动已更新，但 Doze 白名单设置失败：$it" }
+    /**
+     * Applies a background restriction through both channels the platform understands: the
+     * `RUN_ANY_IN_BACKGROUND` app-op (what older Settings versions write) and the `restricted`
+     * standby bucket (what current Settings versions use). The app-op can be recomputed by the
+     * system, so the bucket is what keeps the restriction in place across restarts.
+     */
+    private fun restrictBackground(packageName: String): String? {
+        // Leaving the Doze whitelist is best effort: it must happen before the restricted bucket
+        // can take effect, but a non-whitelisted package may answer with a non-zero exit code.
+        setUnrestricted(packageName, false)
+
+        val opError = setBackgroundOp(packageName, "ignore")
+        val opApplied = opError == null && isBackgroundOpRestricted(packageName)
+
+        val bucket = ShizukuShell.exec(
+            "am set-standby-bucket $packageName restricted",
+            COMMAND_TIMEOUT_MS
+        )
+        val bucketApplied = bucket.success && isRestrictedBucket(packageName)
+
+        return if (opApplied || bucketApplied) {
+            null
+        } else {
+            opError ?: "系统未接受后台限制：${describe(bucket)}"
+        }
+    }
+
+    private fun allowBackground(packageName: String, whitelist: Boolean): String? {
+        val opError = setBackgroundOp(packageName, "allow")
+        if (isRestrictedBucket(packageName)) {
+            ShizukuShell.exec("am set-standby-bucket $packageName active", COMMAND_TIMEOUT_MS)
+        }
+        if (opError != null) return opError
+        setUnrestricted(packageName, whitelist)?.let { error ->
+            if (whitelist) return "Doze 白名单设置失败：$error"
+        }
+        return null
     }
 
     /** Returns null on success, or a human-readable error. */
@@ -113,19 +154,102 @@ class BackgroundPolicyRepository(private val context: Context) {
         return if (result.success) null else describe(result)
     }
 
-    private fun queryBackgroundRestrictedPackages(): Set<String> {
+    private fun queryRestrictedPackages(packagesByUid: Map<Int, List<String>>): Set<String> {
         val errors = mutableListOf<String>()
+        var appOpsRead = false
+        val restricted = mutableSetOf<String>()
         for (op in listOf(BACKGROUND_OP, LEGACY_BACKGROUND_OP)) {
-            val result = ShizukuShell.exec("cmd appops query-op $op ignore", QUERY_TIMEOUT_MS)
-            if (result.success) {
-                return result.stdout.lineSequence()
-                    .map { it.trim().substringBefore(':').trim() }
-                    .filter { PACKAGE_NAME.matches(it) }
-                    .toSet()
+            var opRead = false
+            // Some builds normalise `ignore` to `deny`, so both modes are queried.
+            for (mode in listOf("ignore", "deny")) {
+                val result = ShizukuShell.exec("cmd appops query-op $op $mode", QUERY_TIMEOUT_MS)
+                if (result.success) {
+                    opRead = true
+                    restricted += parsePackageLines(result.stdout, packagesByUid)
+                } else {
+                    errors += describe(result)
+                }
             }
-            errors.add(describe(result))
+            if (opRead) {
+                appOpsRead = true
+                break
+            }
         }
-        throw IllegalStateException("无法读取后台活动状态：${errors.joinToString("；")}")
+        restricted += queryRestrictedBucketPackages()
+
+        if (!appOpsRead && restricted.isEmpty()) {
+            throw IllegalStateException("无法读取后台活动状态：${errors.joinToString("；")}")
+        }
+        return restricted
+    }
+
+    /**
+     * Accepts every shape `cmd appops query-op` has been seen to produce: plain package names,
+     * `package: mode`, `package/uid`, and bare numeric uids.
+     */
+    private fun parsePackageLines(
+        stdout: String,
+        packagesByUid: Map<Int, List<String>>
+    ): Set<String> {
+        val packages = mutableSetOf<String>()
+        stdout.lineSequence().forEach { raw ->
+            val line = raw.trim().substringBefore(':').trim()
+            if (line.isEmpty()) return@forEach
+            when {
+                '/' in line -> {
+                    val name = line.substringBefore('/').trim()
+                    if (PACKAGE_NAME.matches(name)) packages += name
+                }
+                '.' in line && PACKAGE_NAME.matches(line) -> packages += line
+                else -> {
+                    val uid = line
+                        .removePrefix("uid=")
+                        .removePrefix("Uid ")
+                        .removePrefix("uid ")
+                        .trim()
+                        .toIntOrNull()
+                    if (uid != null) packages += packagesByUid[uid].orEmpty()
+                }
+            }
+        }
+        return packages
+    }
+
+    /**
+     * Reads the `restricted` standby bucket. `am get-standby-bucket` without a package lists every
+     * app, so this stays a single command. Unknown output shapes simply yield no matches.
+     */
+    private fun queryRestrictedBucketPackages(): Set<String> {
+        val result = ShizukuShell.exec("am get-standby-bucket", QUERY_TIMEOUT_MS)
+        if (!result.success) return emptySet()
+        return result.stdout.lineSequence().mapNotNull { raw ->
+            val line = raw.trim()
+            if (!line.contains("restricted", ignoreCase = true) &&
+                !RESTRICTED_BUCKET_VALUE.containsMatchIn(line)
+            ) {
+                return@mapNotNull null
+            }
+            PACKAGE_LOOKUP.find(line)?.value
+        }.toSet()
+    }
+
+    /** Checks the app-op mode back through `appops get` to catch silently rejected writes. */
+    private fun isBackgroundOpRestricted(packageName: String): Boolean {
+        for (op in listOf(BACKGROUND_OP, LEGACY_BACKGROUND_OP)) {
+            val result = ShizukuShell.exec("cmd appops get $packageName $op", QUERY_TIMEOUT_MS)
+            if (!result.success) continue
+            val line = result.stdout.lineSequence().firstOrNull { it.contains(op) } ?: continue
+            return line.contains("ignore") || line.contains("deny")
+        }
+        return false
+    }
+
+    private fun isRestrictedBucket(packageName: String): Boolean {
+        val result = ShizukuShell.exec("am get-standby-bucket $packageName", QUERY_TIMEOUT_MS)
+        if (!result.success) return false
+        val text = result.stdout.trim()
+        return text.contains("restricted", ignoreCase = true) ||
+            RESTRICTED_BUCKET_VALUE.containsMatchIn(text)
     }
 
     /** Missing deviceidle support is treated as "nothing whitelisted". */
@@ -171,6 +295,9 @@ class BackgroundPolicyRepository(private val context: Context) {
         const val ICON_SIZE_PX = 72
 
         val PACKAGE_NAME = Regex("""[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*""")
+        val PACKAGE_LOOKUP = Regex("""[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+""")
+        /** `STANDBY_BUCKET_RESTRICTED` as printed by `am get-standby-bucket`. */
+        val RESTRICTED_BUCKET_VALUE = Regex("""\b45\b""")
         val UID_LINE = Regex("""(?:uid\s*=\s*)?(\d+)""")
     }
 }

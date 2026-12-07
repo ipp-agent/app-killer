@@ -12,8 +12,8 @@ android {
         applicationId = "com.appkiller"
         minSdk = 26
         targetSdk = 34
-        versionCode = 13
-        versionName = "2.2.2"
+        versionCode = 14
+        versionName = "2.3.0"
     }
 
     // Release signing is only configured when the CI provides a keystore, so local builds
