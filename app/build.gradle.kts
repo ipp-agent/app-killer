@@ -12,8 +12,8 @@ android {
         applicationId = "com.appkiller"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.1.1"
+        versionCode = 8
+        versionName = "2.1.2"
     }
 
     // Release signing is only configured when the CI provides a keystore, so local builds
@@ -33,10 +33,10 @@ android {
 
     buildTypes {
         release {
-            // R8 is disabled until the v2.1 startup crash is diagnosed: the non-minified build is
-            // the configuration known to run on the test device. CrashHandler reports the stack
-            // trace on the next launch so minification can be re-enabled safely afterwards.
-            isMinifyEnabled = false
+            // R8 is back on, now that app classes are kept explicitly (UserService is created by
+            // name in the Shizuku shell process). Resource shrinking stays off: it only saved a
+            // few hundred KB, while DEX shrinking is what matters for an R8 obfuscation crash.
+            isMinifyEnabled = true
             isShrinkResources = false
             if (releaseKeystoreFile != null) {
                 signingConfig = signingConfigs.getByName("release")
