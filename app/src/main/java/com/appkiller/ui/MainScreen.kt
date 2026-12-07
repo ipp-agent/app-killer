@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -38,6 +39,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -314,6 +316,7 @@ private fun PolicyTab(
     var pendingChange by remember { mutableStateOf<PendingPolicyChange?>(null) }
     var detailTarget by remember { mutableStateOf<ManagedApp?>(null) }
     var logVisible by remember { mutableStateOf(false) }
+    var infoVisible by remember { mutableStateOf(false) }
 
     fun requestMode(app: ManagedApp, mode: BackgroundMode) {
         if (app.isSystem) {
@@ -334,40 +337,23 @@ private fun PolicyTab(
     Column(modifier = Modifier.fillMaxSize()) {
         ShizukuStatusCard(shizuku = shizuku, viewModel = viewModel)
         if (shizuku.permissionGranted) {
-            PolicyHintCard(onShowLog = {
-                viewModel.refreshPolicyLogs()
-                logVisible = true
-            })
-            OutlinedTextField(
-                value = ui.policyQuery,
-                onValueChange = viewModel::setPolicyQuery,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 4.dp),
-                placeholder = { Text("搜索应用名或包名") },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                singleLine = true
-            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp),
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("显示系统应用", style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.width(8.dp))
-                Switch(
-                    checked = ui.policyShowSystemApps,
-                    onCheckedChange = viewModel::setPolicyShowSystemApps
+                OutlinedTextField(
+                    value = ui.policyQuery,
+                    onValueChange = viewModel::setPolicyQuery,
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("搜索应用名或包名") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    singleLine = true
                 )
-                Spacer(Modifier.weight(1f))
-                Text(
-                    "已限制 ${ui.policyApps.count { it.backgroundMode == BackgroundMode.RESTRICTED }} 个 · " +
-                        "显示 ${filteredApps.size} / ${ui.policyApps.size}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.End
-                )
+                IconButton(onClick = { infoVisible = true }) {
+                    Icon(Icons.Default.Info, contentDescription = "后台策略说明")
+                }
             }
             Row(
                 modifier = Modifier
@@ -375,17 +361,28 @@ private fun PolicyTab(
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("隐藏已检查", style = MaterialTheme.typography.bodyMedium)
-                Spacer(Modifier.width(8.dp))
-                Switch(
-                    checked = ui.policyHideChecked,
-                    onCheckedChange = viewModel::setPolicyHideChecked
+                FilterChip(
+                    selected = ui.policyShowSystemApps,
+                    onClick = { viewModel.setPolicyShowSystemApps(!ui.policyShowSystemApps) },
+                    label = { Text("系统应用") }
                 )
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
+                    selected = ui.policyHideChecked,
+                    onClick = { viewModel.setPolicyHideChecked(!ui.policyHideChecked) },
+                    label = { Text("隐藏已检查") }
+                )
                 Text(
-                    "已检查 ${ui.policyApps.count { it.packageName in ui.policyChecked }} 个",
+                    "已限制 ${ui.policyApps.count { it.backgroundMode == BackgroundMode.RESTRICTED }} · " +
+                        "${filteredApps.size}/${ui.policyApps.size}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp)
                 )
             }
             HorizontalDivider()
@@ -458,6 +455,34 @@ private fun PolicyTab(
         )
     }
 
+    if (infoVisible) {
+        AlertDialog(
+            onDismissRequest = { infoVisible = false },
+            title = { Text("后台策略说明") },
+            text = {
+                Text(
+                    "限制后台活动：应用不再持续在后台运行，但仍可能被推送等事件唤醒，可能影响通知与同步。\n\n" +
+                        "限制后台数据：仅限制后台移动数据，Wi-Fi 与前台使用不受影响。\n\n" +
+                        "「无限制」会把应用加入 Doze 白名单；修改系统应用前会再次确认。"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    infoVisible = false
+                    viewModel.refreshPolicyLogs()
+                    logVisible = true
+                }) {
+                    Text("查看操作日志")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { infoVisible = false }) {
+                    Text("知道了")
+                }
+            }
+        )
+    }
+
     if (logVisible) {
         PolicyLogDialog(logs = ui.policyLogs, onDismiss = { logVisible = false })
     }
@@ -511,32 +536,6 @@ private fun applyPolicyChange(viewModel: MainViewModel, change: PendingPolicyCha
 }
 
 @Composable
-private fun PolicyHintCard(onShowLog: () -> Unit) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp)
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text("后台策略（通过 Shizuku 设置）", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(4.dp))
-            Text(
-                "限制后台活动：应用不再持续在后台运行，但仍可能被推送等事件唤醒，可能影响通知与同步。\n" +
-                    "限制后台数据：仅限制后台移动数据，Wi-Fi 与前台使用不受影响。\n" +
-                    "修改系统应用前会再次确认。",
-                style = MaterialTheme.typography.bodySmall
-            )
-            TextButton(
-                onClick = onShowLog,
-                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp)
-            ) {
-                Text("查看操作日志")
-            }
-        }
-    }
-}
-
-@Composable
 private fun PolicyRow(
     app: ManagedApp,
     updating: Boolean,
@@ -579,6 +578,10 @@ private fun PolicyRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (app.backgroundMode == BackgroundMode.UNRESTRICTED) {
+                        Spacer(Modifier.width(6.dp))
+                        UnrestrictedBadge()
+                    }
                     if (app.isSystem) {
                         Spacer(Modifier.width(6.dp))
                         SystemBadge()
@@ -607,7 +610,7 @@ private fun PolicyRow(
                 Text("更多")
             }
         }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(2.dp))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -615,12 +618,9 @@ private fun PolicyRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (app.backgroundMode == BackgroundMode.UNRESTRICTED) {
-                    "限制后台活动（当前无限制）"
-                } else {
-                    "限制后台活动"
-                },
+                "限制活动",
                 style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
                 modifier = Modifier.weight(1f)
             )
             Switch(
@@ -628,16 +628,11 @@ private fun PolicyRow(
                 enabled = !updating,
                 onCheckedChange = onToggleActivity
             )
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 56.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+            Spacer(Modifier.width(16.dp))
             Text(
-                "限制后台数据",
+                "限制数据",
                 style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
                 modifier = Modifier.weight(1f)
             )
             Switch(
@@ -914,6 +909,21 @@ private fun PolicyLogDialog(logs: List<PolicyLogEntry>, onDismiss: () -> Unit) {
             }
         }
     )
+}
+
+@Composable
+private fun UnrestrictedBadge() {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        shape = RoundedCornerShape(4.dp)
+    ) {
+        Text(
+            text = "无限制",
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+        )
+    }
 }
 
 @Composable
