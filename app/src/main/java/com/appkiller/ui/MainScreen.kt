@@ -57,6 +57,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -73,7 +74,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
+
 import com.appkiller.data.BackgroundMode
 import com.appkiller.data.ManagedApp
 import com.appkiller.data.PolicyLogEntry
@@ -92,8 +93,8 @@ private val DATE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(viewModel: MainViewModel) {
-    val ui by viewModel.ui.collectAsStateWithLifecycle()
-    val shizuku by ShizukuManager.state.collectAsStateWithLifecycle()
+    val ui by viewModel.ui.collectAsState()
+    val shizuku by ShizukuManager.state.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var scheduleTarget by remember { mutableStateOf<RunningApp?>(null) }
