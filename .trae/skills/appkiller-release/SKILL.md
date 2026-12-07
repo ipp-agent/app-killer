@@ -74,7 +74,8 @@ established conventions, so follow it instead of improvising.
    gh release view vX.Y.Z --json name,tagName,assets,url \
      --jq '{name,tagName,url,assets:[.assets[]|{name,size}]}'
    ```
-   Expect asset `AppKiller-vX.Y.Z.apk` (~6 MB). Report the release URL and APK name.
+   Expect asset `AppKiller-vX.Y.Z.apk` (~1.4 MB with R8, ~6 MB when minify is off).
+   Report the release URL and APK name.
 
 ## Merging a feature branch back (only if one was used)
 
@@ -93,3 +94,9 @@ git branch -d <branch> && git push origin --delete <branch>
 - App runtime report about Shizuku `ps` failures: commands run through a Shizuku
   **UserService** (`IUserService.aidl` + `UserService.kt` + `UserServiceClient.kt`),
   not the removed `Shizuku.newProcess`. Keep that architecture when touching shell exec.
+- App crashes on launch after a release: suspect R8. Shizuku instantiates `UserService` by
+  name, and R8 can fold `UserService::class.java.name` and delete the class (v2.1.0 did
+  exactly this). `proguard-rules.pro` keeps all of `com.appkiller.**` — never drop that rule.
+  `CrashHandler` shows the last stack trace on the next launch; ask for that screenshot
+  instead of guessing, and only re-enable R8 when the built DEX still contains
+  `UserService.<init>()`, `IUserService.exec` and `MainViewModel(Application)`.
