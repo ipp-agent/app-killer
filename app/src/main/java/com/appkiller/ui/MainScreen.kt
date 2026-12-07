@@ -100,6 +100,7 @@ fun MainScreen(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var scheduleTarget by remember { mutableStateOf<RunningApp?>(null) }
+    var policyQuickTarget by remember { mutableStateOf<ManagedApp?>(null) }
     val context = LocalContext.current
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -172,7 +173,23 @@ fun MainScreen(viewModel: MainViewModel) {
                     ui = ui,
                     shizuku = shizuku,
                     viewModel = viewModel,
-                    onSchedule = { scheduleTarget = it }
+                    onSchedule = { scheduleTarget = it },
+                    onManagePolicy = { running ->
+                        val managed = ui.policyApps.firstOrNull {
+                            it.packageName == running.packageName
+                        }
+                        if (managed != null) {
+                            policyQuickTarget = managed
+                        } else {
+                            // Policy data is not loaded yet (or the read failed): fall back to the
+                            // policy tab filtered to this app.
+                            selectedTab = 1
+                            viewModel.setPolicyQuery(running.packageName)
+                            if (shizuku.permissionGranted && !ui.policyHasLoaded) {
+                                viewModel.refreshPolicyApps()
+                            }
+                        }
+                    }
                 )
 
                 1 -> PolicyTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
@@ -194,6 +211,16 @@ fun MainScreen(viewModel: MainViewModel) {
             }
         )
     }
+
+    val quickTarget = policyQuickTarget
+    if (quickTarget != null) {
+        PolicyDetailHost(
+            app = quickTarget,
+            ui = ui,
+            viewModel = viewModel,
+            onDismiss = { policyQuickTarget = null }
+        )
+    }
 }
 
 @Composable
@@ -201,8 +228,10 @@ private fun AppListTab(
     ui: UiState,
     shizuku: ShizukuManager.State,
     viewModel: MainViewModel,
-    onSchedule: (RunningApp) -> Unit
+    onSchedule: (RunningApp) -> Unit,
+    onManagePolicy: (RunningApp) -> Unit
 ) {
+    var killTarget by remember { mutableStateOf<RunningApp?>(null) }
     val filteredApps = remember(ui.runningApps, ui.query, ui.showSystemApps) {
         val query = ui.query.trim().lowercase()
         ui.runningApps.filter { app ->
@@ -234,14 +263,27 @@ private fun AppListTab(
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("显示系统应用", style = MaterialTheme.typography.bodyMedium)
+                FilterChip(
+                    selected = ui.showSystemApps,
+                    onClick = { viewModel.setShowSystemApps(!ui.showSystemApps) },
+                    label = { Text("系统应用") }
+                )
                 Spacer(Modifier.width(8.dp))
-                Switch(checked = ui.showSystemApps, onCheckedChange = viewModel::setShowSystemApps)
-                Spacer(Modifier.weight(1f))
+                FilterChip(
+                    selected = ui.confirmBeforeKill,
+                    onClick = { viewModel.setConfirmBeforeKill(!ui.confirmBeforeKill) },
+                    label = { Text("强杀前确认") }
+                )
                 Text(
-                    "显示 ${filteredApps.size} / ${ui.runningApps.size} 个",
+                    "显示 ${filteredApps.size}/${ui.runningApps.size}",
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 8.dp)
                 )
             }
             HorizontalDivider()
@@ -272,8 +314,15 @@ private fun AppListTab(
                         items(filteredApps, key = { it.packageName }) { app ->
                             AppRow(
                                 app = app,
-                                onKill = { viewModel.killApp(app) },
-                                onSchedule = { onSchedule(app) }
+                                onKill = {
+                                    if (ui.confirmBeforeKill) {
+                                        killTarget = app
+                                    } else {
+                                        viewModel.killApp(app)
+                                    }
+                                },
+                                onSchedule = { onSchedule(app) },
+                                onPolicy = { onManagePolicy(app) }
                             )
                             HorizontalDivider()
                         }
@@ -283,6 +332,28 @@ private fun AppListTab(
         } else {
             EmptyHint("获得 Shizuku 权限后，这里会显示正在运行的第三方应用")
         }
+    }
+
+    val target = killTarget
+    if (target != null) {
+        AlertDialog(
+            onDismissRequest = { killTarget = null },
+            title = { Text("强制停止") },
+            text = { Text("确定要结束「${target.label}」的所有进程吗？") },
+            confirmButton = {
+                TextButton(onClick = {
+                    killTarget = null
+                    viewModel.killApp(target)
+                }) {
+                    Text("强制停止", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { killTarget = null }) {
+                    Text("取消")
+                }
+            }
+        )
     }
 }
 
@@ -437,21 +508,11 @@ private fun PolicyTab(
 
     val target = detailTarget
     if (target != null) {
-        PolicyDetailDialog(
+        PolicyDetailHost(
             app = target,
-            taskCount = ui.tasks.count { it.packageName == target.packageName },
-            checked = target.packageName in ui.policyChecked,
-            updating = target.packageName in ui.policyUpdating,
-            onDismiss = { detailTarget = null },
-            onApply = { mode, dataRestricted, isChecked ->
-                detailTarget = null
-                if (target.backgroundMode != mode) viewModel.setBackgroundMode(target, mode)
-                if (target.backgroundDataRestricted != dataRestricted) {
-                    viewModel.setBackgroundData(target, dataRestricted)
-                }
-                viewModel.setPolicyChecked(target, isChecked)
-            },
-            onStop = { force -> viewModel.stopPolicyApp(target, force) }
+            ui = ui,
+            viewModel = viewModel,
+            onDismiss = { detailTarget = null }
         )
     }
 
@@ -642,6 +703,31 @@ private fun PolicyRow(
             )
         }
     }
+}
+
+@Composable
+private fun PolicyDetailHost(
+    app: ManagedApp,
+    ui: UiState,
+    viewModel: MainViewModel,
+    onDismiss: () -> Unit
+) {
+    PolicyDetailDialog(
+        app = app,
+        taskCount = ui.tasks.count { it.packageName == app.packageName },
+        checked = app.packageName in ui.policyChecked,
+        updating = app.packageName in ui.policyUpdating,
+        onDismiss = onDismiss,
+        onApply = { mode, dataRestricted, isChecked ->
+            onDismiss()
+            if (app.backgroundMode != mode) viewModel.setBackgroundMode(app, mode)
+            if (app.backgroundDataRestricted != dataRestricted) {
+                viewModel.setBackgroundData(app, dataRestricted)
+            }
+            viewModel.setPolicyChecked(app, isChecked)
+        },
+        onStop = { force -> viewModel.stopPolicyApp(app, force) }
+    )
 }
 
 @Composable
@@ -1030,7 +1116,12 @@ private fun ShizukuStatusCard(shizuku: ShizukuManager.State, viewModel: MainView
 }
 
 @Composable
-private fun AppRow(app: RunningApp, onKill: () -> Unit, onSchedule: () -> Unit) {
+private fun AppRow(
+    app: RunningApp,
+    onKill: () -> Unit,
+    onSchedule: () -> Unit,
+    onPolicy: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1088,6 +1179,12 @@ private fun AppRow(app: RunningApp, onKill: () -> Unit, onSchedule: () -> Unit) 
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
         ) {
             Text("关闭", color = MaterialTheme.colorScheme.error)
+        }
+        TextButton(
+            onClick = onPolicy,
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text("策略")
         }
         TextButton(
             onClick = onSchedule,

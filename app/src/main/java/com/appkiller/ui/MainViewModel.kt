@@ -32,6 +32,7 @@ data class UiState(
     val loading: Boolean = false,
     val query: String = "",
     val showSystemApps: Boolean = true,
+    val confirmBeforeKill: Boolean = false,
     val exactAlarmAllowed: Boolean = true,
     val hasLoaded: Boolean = false,
     val policyApps: List<ManagedApp> = emptyList(),
@@ -58,6 +59,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _ui = MutableStateFlow(
         UiState(
             showSystemApps = preferences.getBoolean(KEY_SHOW_SYSTEM_APPS, true),
+            confirmBeforeKill = preferences.getBoolean(KEY_CONFIRM_BEFORE_KILL, false),
             policyShowSystemApps = preferences.getBoolean(KEY_POLICY_SHOW_SYSTEM_APPS, false),
             policyHideChecked = preferences.getBoolean(KEY_POLICY_HIDE_CHECKED, false),
             policyChecked = preferences.getStringSet(KEY_POLICY_CHECKED, emptySet()).orEmpty()
@@ -407,6 +409,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(showSystemApps = show) }
     }
 
+    fun setConfirmBeforeKill(confirm: Boolean) {
+        preferences.edit().putBoolean(KEY_CONFIRM_BEFORE_KILL, confirm).apply()
+        _ui.update { it.copy(confirmBeforeKill = confirm) }
+    }
+
     fun consumeMessage() = _ui.update { it.copy(message = null) }
 
     fun openExactAlarmSettings() = TaskScheduler.openExactAlarmSettings(appContext)
@@ -414,6 +421,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val PREFS_NAME = "app_settings"
         private const val KEY_SHOW_SYSTEM_APPS = "show_system_apps"
+        private const val KEY_CONFIRM_BEFORE_KILL = "confirm_before_kill"
         private const val KEY_POLICY_SHOW_SYSTEM_APPS = "policy_show_system_apps"
         private const val KEY_POLICY_HIDE_CHECKED = "policy_hide_checked"
         private const val KEY_POLICY_CHECKED = "policy_checked"
