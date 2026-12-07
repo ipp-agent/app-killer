@@ -405,6 +405,14 @@ private fun PolicyTab(
         }
     }
 
+    fun requestUnrestricted(app: ManagedApp) {
+        if (app.isSystem) {
+            pendingChange = PendingPolicyChange(app, PolicyKind.ALLOW_ALL)
+        } else {
+            viewModel.setUnrestricted(app)
+        }
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
         ShizukuStatusCard(shizuku = shizuku, viewModel = viewModel)
         if (shizuku.permissionGranted) {
@@ -494,6 +502,7 @@ private fun PolicyTab(
                                     )
                                 },
                                 onToggleData = { requestData(app, it) },
+                                onUnrestrict = { requestUnrestricted(app) },
                                 onMore = { detailTarget = app }
                             )
                             HorizontalDivider()
@@ -524,7 +533,8 @@ private fun PolicyTab(
                 Text(
                     "限制后台活动：应用不再持续在后台运行，但仍可能被推送等事件唤醒，可能影响通知与同步。\n\n" +
                         "限制后台数据：仅限制后台移动数据，Wi-Fi 与前台使用不受影响。\n\n" +
-                        "「无限制」会把应用加入 Doze 白名单；修改系统应用前会再次确认。"
+                        "「无限制」会把应用加入 Doze 白名单；「不限制后台」会同时恢复后台活动和后台数据。\n\n" +
+                        "修改系统应用前会再次确认。"
                 )
             },
             confirmButton = {
@@ -554,10 +564,13 @@ private fun PolicyTab(
             onDismissRequest = { pendingChange = null },
             title = { Text("修改系统应用") },
             text = {
+                val what = when (change.kind) {
+                    PolicyKind.BACKGROUND_ACTIVITY -> "后台活动"
+                    PolicyKind.BACKGROUND_DATA -> "后台数据"
+                    PolicyKind.ALLOW_ALL -> "后台活动与后台数据"
+                }
                 Text(
-                    "${change.app.label} 是系统应用，修改其" +
-                        (if (change.kind == PolicyKind.BACKGROUND_ACTIVITY) "后台活动" else "后台数据") +
-                        "策略可能影响系统功能。确定继续吗？"
+                    "${change.app.label} 是系统应用，修改其${what}策略可能影响系统功能。确定继续吗？"
                 )
             },
             confirmButton = {
@@ -577,7 +590,7 @@ private fun PolicyTab(
     }
 }
 
-private enum class PolicyKind { BACKGROUND_ACTIVITY, BACKGROUND_DATA }
+private enum class PolicyKind { BACKGROUND_ACTIVITY, BACKGROUND_DATA, ALLOW_ALL }
 
 private data class PendingPolicyChange(
     val app: ManagedApp,
@@ -593,6 +606,9 @@ private fun applyPolicyChange(viewModel: MainViewModel, change: PendingPolicyCha
 
         PolicyKind.BACKGROUND_DATA ->
             viewModel.setBackgroundData(change.app, change.restricted)
+
+        PolicyKind.ALLOW_ALL ->
+            viewModel.setUnrestricted(change.app)
     }
 }
 
@@ -604,6 +620,7 @@ private fun PolicyRow(
     hasTask: Boolean,
     onToggleActivity: (Boolean) -> Unit,
     onToggleData: (Boolean) -> Unit,
+    onUnrestrict: () -> Unit,
     onMore: () -> Unit
 ) {
     Column(
@@ -675,15 +692,15 @@ private fun PolicyRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 56.dp),
+                .padding(start = 56.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 "限制活动",
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                modifier = Modifier.weight(1f)
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1
             )
+            Spacer(Modifier.width(4.dp))
             Switch(
                 checked = app.backgroundMode == BackgroundMode.RESTRICTED,
                 enabled = !updating,
@@ -692,15 +709,25 @@ private fun PolicyRow(
             Spacer(Modifier.width(16.dp))
             Text(
                 "限制数据",
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                modifier = Modifier.weight(1f)
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1
             )
+            Spacer(Modifier.width(4.dp))
             Switch(
                 checked = app.backgroundDataRestricted,
                 enabled = !updating,
                 onCheckedChange = onToggleData
             )
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                onClick = onUnrestrict,
+                enabled = !updating &&
+                    (app.backgroundMode != BackgroundMode.UNRESTRICTED ||
+                        app.backgroundDataRestricted),
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+            ) {
+                Text("不限制后台", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
         }
     }
 }

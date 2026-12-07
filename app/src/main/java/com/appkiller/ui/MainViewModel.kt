@@ -275,6 +275,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setUnrestricted(app: ManagedApp) {
+        if (app.packageName in _ui.value.policyUpdating) return
+        val previousMode = app.backgroundMode
+        val previousData = app.backgroundDataRestricted
+        if (previousMode == BackgroundMode.UNRESTRICTED && !previousData) return
+        updatePolicyApp(app.packageName) {
+            it.copy(
+                backgroundMode = BackgroundMode.UNRESTRICTED,
+                backgroundDataRestricted = false
+            )
+        }
+        _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                try {
+                    if (!ShizukuShell.hasPermission()) {
+                        throw IllegalStateException("未获得 Shizuku 授权")
+                    }
+                    if (previousMode != BackgroundMode.UNRESTRICTED) {
+                        policyRepository.setBackgroundMode(
+                            app.packageName,
+                            BackgroundMode.UNRESTRICTED
+                        )
+                    }
+                    if (previousData) {
+                        policyRepository.setBackgroundDataRestricted(app.uid, false)
+                    }
+                    null
+                } catch (t: Throwable) {
+                    t.message ?: "未知错误"
+                }
+            }
+            if (error == null) {
+                _ui.update {
+                    it.copy(
+                        policyUpdating = it.policyUpdating - app.packageName,
+                        message = "${app.label}：不限制后台"
+                    )
+                }
+                addLog(app, "不限制后台", true, null)
+            } else {
+                updatePolicyApp(app.packageName) {
+                    it.copy(
+                        backgroundMode = previousMode,
+                        backgroundDataRestricted = previousData
+                    )
+                }
+                _ui.update {
+                    it.copy(
+                        policyUpdating = it.policyUpdating - app.packageName,
+                        message = "修改 ${app.label} 失败：$error"
+                    )
+                }
+                addLog(app, "不限制后台", false, error)
+            }
+        }
+    }
+
     fun stopPolicyApp(app: ManagedApp, force: Boolean) {
         if (app.packageName in _ui.value.policyUpdating) return
         val action = if (force) "强制停止" else "停止"
