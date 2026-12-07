@@ -215,7 +215,7 @@ private fun AppListTab(
                 Switch(checked = ui.showSystemApps, onCheckedChange = viewModel::setShowSystemApps)
                 Spacer(Modifier.weight(1f))
                 Text(
-                    "运行中 ${ui.runningApps.size} 个",
+                    "显示 ${filteredApps.size} / ${ui.runningApps.size} 个",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -264,29 +264,17 @@ private fun AppListTab(
 
 @Composable
 private fun ShizukuStatusCard(shizuku: ShizukuManager.State, viewModel: MainViewModel) {
+    if (shizuku.permissionGranted) return
+
     val context = LocalContext.current
-    val containerColor = if (shizuku.permissionGranted) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        MaterialTheme.colorScheme.errorContainer
-    }
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 8.dp),
-        colors = CardDefaults.cardColors(containerColor = containerColor)
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             when {
-                shizuku.permissionGranted -> {
-                    Text("Shizuku 已连接，权限已授予", style = MaterialTheme.typography.titleSmall)
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "可以通过 Shizuku 读取进程列表并执行强制停止。",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                }
-
                 !shizuku.binderAlive -> {
                     Text("Shizuku 服务未运行", style = MaterialTheme.typography.titleSmall)
                     Spacer(Modifier.height(4.dp))

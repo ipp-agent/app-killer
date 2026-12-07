@@ -1,6 +1,7 @@
 package com.appkiller.ui
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.appkiller.alarm.TaskScheduler
@@ -36,8 +37,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
     private val repository = AppRepository(appContext)
     private val store = TaskStore.get(appContext)
+    private val preferences = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private val _ui = MutableStateFlow(UiState())
+    private val _ui = MutableStateFlow(
+        UiState(showSystemApps = preferences.getBoolean(KEY_SHOW_SYSTEM_APPS, true))
+    )
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     private var permissionGrantedBefore = false
@@ -175,9 +179,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setQuery(query: String) = _ui.update { it.copy(query = query) }
 
-    fun setShowSystemApps(show: Boolean) = _ui.update { it.copy(showSystemApps = show) }
+    fun setShowSystemApps(show: Boolean) {
+        preferences.edit().putBoolean(KEY_SHOW_SYSTEM_APPS, show).apply()
+        _ui.update { it.copy(showSystemApps = show) }
+    }
 
     fun consumeMessage() = _ui.update { it.copy(message = null) }
 
     fun openExactAlarmSettings() = TaskScheduler.openExactAlarmSettings(appContext)
+
+    companion object {
+        private const val PREFS_NAME = "app_settings"
+        private const val KEY_SHOW_SYSTEM_APPS = "show_system_apps"
+    }
 }
