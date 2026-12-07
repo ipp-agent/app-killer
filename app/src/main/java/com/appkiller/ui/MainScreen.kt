@@ -1,12 +1,16 @@
 package com.appkiller.ui
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -15,13 +19,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
@@ -67,7 +74,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.appkiller.data.BackgroundMode
 import com.appkiller.data.ManagedApp
+import com.appkiller.data.PolicyLogEntry
 import com.appkiller.data.RunningApp
 import com.appkiller.data.ScheduledTask
 import com.appkiller.data.TaskType
@@ -280,10 +289,20 @@ private fun PolicyTab(
     shizuku: ShizukuManager.State,
     viewModel: MainViewModel
 ) {
-    val filteredApps = remember(ui.policyApps, ui.policyQuery, ui.policyShowSystemApps) {
+    val taskPackages = remember(ui.tasks) {
+        ui.tasks.mapTo(HashSet()) { it.packageName }
+    }
+    val filteredApps = remember(
+        ui.policyApps,
+        ui.policyQuery,
+        ui.policyShowSystemApps,
+        ui.policyHideChecked,
+        ui.policyChecked
+    ) {
         val query = ui.policyQuery.trim().lowercase()
         ui.policyApps.filter { app ->
             (ui.policyShowSystemApps || !app.isSystem) &&
+                (!ui.policyHideChecked || app.packageName !in ui.policyChecked) &&
                 (
                     query.isEmpty() ||
                         app.label.lowercase().contains(query) ||
@@ -292,19 +311,32 @@ private fun PolicyTab(
         }
     }
     var pendingChange by remember { mutableStateOf<PendingPolicyChange?>(null) }
+    var detailTarget by remember { mutableStateOf<ManagedApp?>(null) }
+    var logVisible by remember { mutableStateOf(false) }
 
-    fun requestChange(app: ManagedApp, kind: PolicyKind, restricted: Boolean) {
+    fun requestMode(app: ManagedApp, mode: BackgroundMode) {
         if (app.isSystem) {
-            pendingChange = PendingPolicyChange(app, kind, restricted)
-            return
+            pendingChange = PendingPolicyChange(app, PolicyKind.BACKGROUND_ACTIVITY, mode = mode)
+        } else {
+            viewModel.setBackgroundMode(app, mode)
         }
-        applyPolicyChange(viewModel, app, kind, restricted)
+    }
+
+    fun requestData(app: ManagedApp, restricted: Boolean) {
+        if (app.isSystem) {
+            pendingChange = PendingPolicyChange(app, PolicyKind.BACKGROUND_DATA, restricted = restricted)
+        } else {
+            viewModel.setBackgroundData(app, restricted)
+        }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
         ShizukuStatusCard(shizuku = shizuku, viewModel = viewModel)
         if (shizuku.permissionGranted) {
-            PolicyHintCard()
+            PolicyHintCard(onShowLog = {
+                viewModel.refreshPolicyLogs()
+                logVisible = true
+            })
             OutlinedTextField(
                 value = ui.policyQuery,
                 onValueChange = viewModel::setPolicyQuery,
@@ -329,11 +361,30 @@ private fun PolicyTab(
                 )
                 Spacer(Modifier.weight(1f))
                 Text(
-                    "已限制 ${ui.policyApps.count { it.backgroundRestricted }} 个 · 显示 " +
-                        "${filteredApps.size} / ${ui.policyApps.size}",
+                    "已限制 ${ui.policyApps.count { it.backgroundMode == BackgroundMode.RESTRICTED }} 个 · " +
+                        "显示 ${filteredApps.size} / ${ui.policyApps.size}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.End
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("隐藏已检查", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = ui.policyHideChecked,
+                    onCheckedChange = viewModel::setPolicyHideChecked
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "已检查 ${ui.policyApps.count { it.packageName in ui.policyChecked }} 个",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
             HorizontalDivider()
@@ -365,12 +416,16 @@ private fun PolicyTab(
                             PolicyRow(
                                 app = app,
                                 updating = app.packageName in ui.policyUpdating,
-                                onToggleActivity = {
-                                    requestChange(app, PolicyKind.BACKGROUND_ACTIVITY, it)
+                                checked = app.packageName in ui.policyChecked,
+                                hasTask = app.packageName in taskPackages,
+                                onToggleActivity = { checked ->
+                                    requestMode(
+                                        app,
+                                        if (checked) BackgroundMode.RESTRICTED else BackgroundMode.DEFAULT
+                                    )
                                 },
-                                onToggleData = {
-                                    requestChange(app, PolicyKind.BACKGROUND_DATA, it)
-                                }
+                                onToggleData = { requestData(app, it) },
+                                onMore = { detailTarget = app }
                             )
                             HorizontalDivider()
                         }
@@ -380,6 +435,30 @@ private fun PolicyTab(
         } else {
             EmptyHint("获得 Shizuku 权限后，这里可以批量管理所有应用的后台活动与后台数据")
         }
+    }
+
+    val target = detailTarget
+    if (target != null) {
+        PolicyDetailDialog(
+            app = target,
+            taskCount = ui.tasks.count { it.packageName == target.packageName },
+            checked = target.packageName in ui.policyChecked,
+            updating = target.packageName in ui.policyUpdating,
+            onDismiss = { detailTarget = null },
+            onApply = { mode, dataRestricted, isChecked ->
+                detailTarget = null
+                if (target.backgroundMode != mode) viewModel.setBackgroundMode(target, mode)
+                if (target.backgroundDataRestricted != dataRestricted) {
+                    viewModel.setBackgroundData(target, dataRestricted)
+                }
+                viewModel.setPolicyChecked(target, isChecked)
+            },
+            onStop = { force -> viewModel.stopPolicyApp(target, force) }
+        )
+    }
+
+    if (logVisible) {
+        PolicyLogDialog(logs = ui.policyLogs, onDismiss = { logVisible = false })
     }
 
     val change = pendingChange
@@ -397,7 +476,7 @@ private fun PolicyTab(
             confirmButton = {
                 TextButton(onClick = {
                     pendingChange = null
-                    applyPolicyChange(viewModel, change.app, change.kind, change.restricted)
+                    applyPolicyChange(viewModel, change)
                 }) {
                     Text("确定修改")
                 }
@@ -416,23 +495,22 @@ private enum class PolicyKind { BACKGROUND_ACTIVITY, BACKGROUND_DATA }
 private data class PendingPolicyChange(
     val app: ManagedApp,
     val kind: PolicyKind,
-    val restricted: Boolean
+    val restricted: Boolean = false,
+    val mode: BackgroundMode? = null
 )
 
-private fun applyPolicyChange(
-    viewModel: MainViewModel,
-    app: ManagedApp,
-    kind: PolicyKind,
-    restricted: Boolean
-) {
-    when (kind) {
-        PolicyKind.BACKGROUND_ACTIVITY -> viewModel.setBackgroundActivity(app, restricted)
-        PolicyKind.BACKGROUND_DATA -> viewModel.setBackgroundData(app, restricted)
+private fun applyPolicyChange(viewModel: MainViewModel, change: PendingPolicyChange) {
+    when (change.kind) {
+        PolicyKind.BACKGROUND_ACTIVITY ->
+            viewModel.setBackgroundMode(change.app, change.mode ?: BackgroundMode.DEFAULT)
+
+        PolicyKind.BACKGROUND_DATA ->
+            viewModel.setBackgroundData(change.app, change.restricted)
     }
 }
 
 @Composable
-private fun PolicyHintCard() {
+private fun PolicyHintCard(onShowLog: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -447,6 +525,12 @@ private fun PolicyHintCard() {
                     "修改系统应用前会再次确认。",
                 style = MaterialTheme.typography.bodySmall
             )
+            TextButton(
+                onClick = onShowLog,
+                contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp)
+            ) {
+                Text("查看操作日志")
+            }
         }
     }
 }
@@ -455,8 +539,11 @@ private fun PolicyHintCard() {
 private fun PolicyRow(
     app: ManagedApp,
     updating: Boolean,
+    checked: Boolean,
+    hasTask: Boolean,
     onToggleActivity: (Boolean) -> Unit,
-    onToggleData: (Boolean) -> Unit
+    onToggleData: (Boolean) -> Unit,
+    onMore: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -495,6 +582,14 @@ private fun PolicyRow(
                         Spacer(Modifier.width(6.dp))
                         SystemBadge()
                     }
+                    if (checked) {
+                        Spacer(Modifier.width(6.dp))
+                        CheckedBadge()
+                    }
+                    if (hasTask) {
+                        Spacer(Modifier.width(6.dp))
+                        TaskBadge()
+                    }
                 }
                 Text(
                     text = app.packageName,
@@ -503,6 +598,12 @@ private fun PolicyRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            TextButton(
+                onClick = onMore,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Text("更多")
             }
         }
         Spacer(Modifier.height(4.dp))
@@ -513,12 +614,16 @@ private fun PolicyRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                "限制后台活动",
+                text = if (app.backgroundMode == BackgroundMode.UNRESTRICTED) {
+                    "限制后台活动（当前无限制）"
+                } else {
+                    "限制后台活动"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.weight(1f)
             )
             Switch(
-                checked = app.backgroundRestricted,
+                checked = app.backgroundMode == BackgroundMode.RESTRICTED,
                 enabled = !updating,
                 onCheckedChange = onToggleActivity
             )
@@ -540,6 +645,303 @@ private fun PolicyRow(
                 onCheckedChange = onToggleData
             )
         }
+    }
+}
+
+@Composable
+private fun PolicyDetailDialog(
+    app: ManagedApp,
+    taskCount: Int,
+    checked: Boolean,
+    updating: Boolean,
+    onDismiss: () -> Unit,
+    onApply: (BackgroundMode, Boolean, Boolean) -> Unit,
+    onStop: (Boolean) -> Unit
+) {
+    var mode by remember(app.packageName) { mutableStateOf(app.backgroundMode) }
+    var dataRestricted by remember(app.packageName) { mutableStateOf(app.backgroundDataRestricted) }
+    var isChecked by remember(app.packageName) { mutableStateOf(checked) }
+    val context = LocalContext.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                val icon = app.icon
+                if (icon != null) {
+                    Image(
+                        bitmap = icon,
+                        contentDescription = null,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = app.label,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (app.isSystem) {
+                            Spacer(Modifier.width(6.dp))
+                            SystemBadge()
+                        }
+                    }
+                    Text(
+                        text = app.packageName,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                if (app.isSystem) {
+                    Text(
+                        "系统应用：修改可能影响系统功能。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(Modifier.height(6.dp))
+                }
+                Text("后台活动", style = MaterialTheme.typography.titleSmall)
+                BackgroundModeOption(
+                    value = BackgroundMode.DEFAULT,
+                    title = "默认",
+                    description = "由系统按应用的使用习惯管理",
+                    selected = mode,
+                    onSelect = { mode = it }
+                )
+                BackgroundModeOption(
+                    value = BackgroundMode.RESTRICTED,
+                    title = "减少后台活动",
+                    description = "不允许持续在后台运行，可能影响通知与同步",
+                    selected = mode,
+                    onSelect = { mode = it }
+                )
+                BackgroundModeOption(
+                    value = BackgroundMode.UNRESTRICTED,
+                    title = "允许无限制的后台活动",
+                    description = "加入 Doze 白名单，系统不会限制其后台运行",
+                    selected = mode,
+                    onSelect = { mode = it }
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "限制后台数据",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = dataRestricted,
+                        enabled = !updating,
+                        onCheckedChange = { dataRestricted = it }
+                    )
+                }
+                Text(
+                    "仅影响后台移动数据，Wi-Fi 与前台使用不受影响",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "标记为已检查",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Switch(
+                        checked = isChecked,
+                        onCheckedChange = { isChecked = it }
+                    )
+                }
+                if (taskCount > 0) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "该应用有 $taskCount 个定时任务，强制停止可能打断正在进行的任务",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        onClick = { onStop(false) },
+                        enabled = !updating,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("停止")
+                    }
+                    TextButton(
+                        onClick = { onStop(true) },
+                        enabled = !updating,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("强制停止", color = MaterialTheme.colorScheme.error)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(
+                        onClick = {
+                            val intent = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.fromParts("package", app.packageName, null)
+                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { context.startActivity(intent) }
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) {
+                        Text("应用信息")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !updating,
+                onClick = { onApply(mode, dataRestricted, isChecked) }
+            ) {
+                Text("应用")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
+}
+
+@Composable
+private fun BackgroundModeOption(
+    value: BackgroundMode,
+    title: String,
+    description: String,
+    selected: BackgroundMode,
+    onSelect: (BackgroundMode) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onSelect(value) }
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        RadioButton(
+            selected = selected == value,
+            onClick = { onSelect(value) }
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(top = 10.dp)
+        ) {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(
+                description,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun PolicyLogDialog(logs: List<PolicyLogEntry>, onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("操作日志") },
+        text = {
+            if (logs.isEmpty()) {
+                Text("还没有操作记录")
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                    items(logs) { entry ->
+                        Column(modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = entry.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = if (entry.success) "成功" else "失败",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (entry.success) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    }
+                                )
+                            }
+                            Text(
+                                text = "${DATE_TIME_FORMATTER.format(
+                                    Instant.ofEpochMilli(entry.timestamp)
+                                        .atZone(ZoneId.systemDefault())
+                                )} · ${entry.action}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            entry.detail?.let {
+                                Text(
+                                    text = it,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                        HorizontalDivider()
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
+}
+
+@Composable
+private fun CheckedBadge() {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        shape = RoundedCornerShape(4.dp)
+    ) {
+        Text(
+            text = "已检查",
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+        )
+    }
+}
+
+@Composable
+private fun TaskBadge() {
+    Surface(
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        shape = RoundedCornerShape(4.dp)
+    ) {
+        Text(
+            text = "定时",
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+        )
     }
 }
 

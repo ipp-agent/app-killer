@@ -6,8 +6,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.appkiller.alarm.TaskScheduler
 import com.appkiller.data.AppRepository
+import com.appkiller.data.BackgroundMode
 import com.appkiller.data.BackgroundPolicyRepository
 import com.appkiller.data.ManagedApp
+import com.appkiller.data.PolicyLogEntry
+import com.appkiller.data.PolicyLogStore
 import com.appkiller.data.RunningApp
 import com.appkiller.data.ScheduledTask
 import com.appkiller.data.TaskStore
@@ -36,6 +39,9 @@ data class UiState(
     val policyHasLoaded: Boolean = false,
     val policyQuery: String = "",
     val policyShowSystemApps: Boolean = false,
+    val policyHideChecked: Boolean = false,
+    val policyChecked: Set<String> = emptySet(),
+    val policyLogs: List<PolicyLogEntry> = emptyList(),
     val policyUpdating: Set<String> = emptySet(),
     val message: String? = null
 )
@@ -46,12 +52,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = AppRepository(appContext)
     private val policyRepository = BackgroundPolicyRepository(appContext)
     private val store = TaskStore.get(appContext)
+    private val policyLogStore = PolicyLogStore.get(appContext)
     private val preferences = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _ui = MutableStateFlow(
         UiState(
             showSystemApps = preferences.getBoolean(KEY_SHOW_SYSTEM_APPS, true),
-            policyShowSystemApps = preferences.getBoolean(KEY_POLICY_SHOW_SYSTEM_APPS, false)
+            policyShowSystemApps = preferences.getBoolean(KEY_POLICY_SHOW_SYSTEM_APPS, false),
+            policyHideChecked = preferences.getBoolean(KEY_POLICY_HIDE_CHECKED, false),
+            policyChecked = preferences.getStringSet(KEY_POLICY_CHECKED, emptySet()).orEmpty()
         )
     )
     val ui: StateFlow<UiState> = _ui.asStateFlow()
@@ -144,9 +153,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 withContext(Dispatchers.IO) { policyRepository.loadApps() }
             }
             if (result.isSuccess) {
+                val apps = result.getOrDefault(emptyList())
+                val installed = apps.mapTo(HashSet()) { it.packageName }
+                val checked = _ui.value.policyChecked intersect installed
+                if (checked.size != _ui.value.policyChecked.size) persistChecked(checked)
                 _ui.update {
                     it.copy(
-                        policyApps = result.getOrDefault(emptyList()),
+                        policyApps = apps,
+                        policyChecked = checked,
                         policyLoading = false,
                         policyHasLoaded = true
                     )
@@ -169,9 +183,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(policyShowSystemApps = show) }
     }
 
-    fun setBackgroundActivity(app: ManagedApp, restricted: Boolean) {
+    fun setPolicyHideChecked(hide: Boolean) {
+        preferences.edit().putBoolean(KEY_POLICY_HIDE_CHECKED, hide).apply()
+        _ui.update { it.copy(policyHideChecked = hide) }
+    }
+
+    fun setPolicyChecked(app: ManagedApp, checked: Boolean) {
+        val updated = if (checked) {
+            _ui.value.policyChecked + app.packageName
+        } else {
+            _ui.value.policyChecked - app.packageName
+        }
+        persistChecked(updated)
+        _ui.update { it.copy(policyChecked = updated) }
+    }
+
+    fun setBackgroundMode(app: ManagedApp, mode: BackgroundMode) {
         if (app.packageName in _ui.value.policyUpdating) return
-        updatePolicyApp(app.packageName) { it.copy(backgroundRestricted = restricted) }
+        val previous = app.backgroundMode
+        if (previous == mode) return
+        updatePolicyApp(app.packageName) { it.copy(backgroundMode = mode) }
         _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
         viewModelScope.launch {
             val error = withContext(Dispatchers.IO) {
@@ -179,7 +210,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (!ShizukuShell.hasPermission()) {
                         throw IllegalStateException("未获得 Shizuku 授权")
                     }
-                    policyRepository.setBackgroundRestricted(app.packageName, restricted)
+                    policyRepository.setBackgroundMode(app.packageName, mode)
                 } catch (t: Throwable) {
                     t.message ?: "未知错误"
                 }
@@ -188,17 +219,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update {
                     it.copy(
                         policyUpdating = it.policyUpdating - app.packageName,
-                        message = "${app.label}：已${if (restricted) "限制" else "恢复"}后台活动"
+                        message = "${app.label}：后台活动${mode.label()}"
                     )
                 }
+                addLog(app, "后台活动：${mode.label()}", true, null)
             } else {
-                updatePolicyApp(app.packageName) { it.copy(backgroundRestricted = !restricted) }
+                updatePolicyApp(app.packageName) { it.copy(backgroundMode = previous) }
                 _ui.update {
                     it.copy(
                         policyUpdating = it.policyUpdating - app.packageName,
                         message = "修改 ${app.label} 失败：$error"
                     )
                 }
+                addLog(app, "后台活动：${mode.label()}", false, error)
             }
         }
     }
@@ -218,6 +251,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     t.message ?: "未知错误"
                 }
             }
+            val action = if (restricted) "限制后台数据" else "允许后台数据"
             if (error == null) {
                 _ui.update {
                     it.copy(
@@ -225,6 +259,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         message = "${app.label}：已${if (restricted) "限制" else "允许"}后台移动数据"
                     )
                 }
+                addLog(app, action, true, null)
             } else {
                 updatePolicyApp(app.packageName) { it.copy(backgroundDataRestricted = !restricted) }
                 _ui.update {
@@ -233,8 +268,60 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         message = "修改 ${app.label} 失败：$error"
                     )
                 }
+                addLog(app, action, false, error)
             }
         }
+    }
+
+    fun stopPolicyApp(app: ManagedApp, force: Boolean) {
+        if (app.packageName in _ui.value.policyUpdating) return
+        val action = if (force) "强制停止" else "停止"
+        _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                try {
+                    if (!ShizukuShell.hasPermission()) {
+                        throw IllegalStateException("未获得 Shizuku 授权")
+                    }
+                    policyRepository.stopApp(app.packageName, force)
+                } catch (t: Throwable) {
+                    t.message ?: "未知错误"
+                }
+            }
+            _ui.update {
+                it.copy(
+                    policyUpdating = it.policyUpdating - app.packageName,
+                    message = if (error == null) {
+                        "${app.label}：已$action"
+                    } else {
+                        "$action ${app.label} 失败：$error"
+                    }
+                )
+            }
+            addLog(app, action, error == null, error)
+        }
+    }
+
+    fun refreshPolicyLogs() {
+        _ui.update { it.copy(policyLogs = policyLogStore.getAll()) }
+    }
+
+    private fun persistChecked(checked: Set<String>) {
+        preferences.edit().putStringSet(KEY_POLICY_CHECKED, checked).apply()
+    }
+
+    private fun addLog(app: ManagedApp, action: String, success: Boolean, detail: String?) {
+        policyLogStore.add(
+            PolicyLogEntry(
+                timestamp = System.currentTimeMillis(),
+                packageName = app.packageName,
+                label = app.label,
+                action = action,
+                success = success,
+                detail = detail
+            )
+        )
+        refreshPolicyLogs()
     }
 
     private fun updatePolicyApp(packageName: String, transform: (ManagedApp) -> ManagedApp) {
@@ -328,5 +415,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREFS_NAME = "app_settings"
         private const val KEY_SHOW_SYSTEM_APPS = "show_system_apps"
         private const val KEY_POLICY_SHOW_SYSTEM_APPS = "policy_show_system_apps"
+        private const val KEY_POLICY_HIDE_CHECKED = "policy_hide_checked"
+        private const val KEY_POLICY_CHECKED = "policy_checked"
     }
+}
+
+private fun BackgroundMode.label(): String = when (this) {
+    BackgroundMode.DEFAULT -> "已恢复默认"
+    BackgroundMode.RESTRICTED -> "已限制"
+    BackgroundMode.UNRESTRICTED -> "已设为无限制"
 }
