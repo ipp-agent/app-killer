@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.appkiller.data.ManagedApp
 import com.appkiller.data.RunningApp
 import com.appkiller.data.ScheduledTask
 import com.appkiller.data.TaskType
@@ -118,7 +119,7 @@ fun MainScreen(viewModel: MainViewModel) {
                 actions = {
                     IconButton(onClick = {
                         ShizukuManager.refresh()
-                        viewModel.refreshApps()
+                        viewModel.refreshAll()
                     }) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新")
                     }
@@ -140,19 +141,30 @@ fun MainScreen(viewModel: MainViewModel) {
                 )
                 Tab(
                     selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
+                    onClick = {
+                        selectedTab = 1
+                        if (shizuku.permissionGranted && !ui.policyHasLoaded && !ui.policyLoading) {
+                            viewModel.refreshPolicyApps()
+                        }
+                    },
+                    text = { Text("后台策略") }
+                )
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
                     text = { Text("定时任务 (${ui.tasks.size})") }
                 )
             }
-            if (selectedTab == 0) {
-                AppListTab(
+            when (selectedTab) {
+                0 -> AppListTab(
                     ui = ui,
                     shizuku = shizuku,
                     viewModel = viewModel,
                     onSchedule = { scheduleTarget = it }
                 )
-            } else {
-                TaskListTab(ui = ui, viewModel = viewModel)
+
+                1 -> PolicyTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
+                else -> TaskListTab(ui = ui, viewModel = viewModel)
             }
         }
     }
@@ -258,6 +270,275 @@ private fun AppListTab(
             }
         } else {
             EmptyHint("获得 Shizuku 权限后，这里会显示正在运行的第三方应用")
+        }
+    }
+}
+
+@Composable
+private fun PolicyTab(
+    ui: UiState,
+    shizuku: ShizukuManager.State,
+    viewModel: MainViewModel
+) {
+    val filteredApps = remember(ui.policyApps, ui.policyQuery, ui.policyShowSystemApps) {
+        val query = ui.policyQuery.trim().lowercase()
+        ui.policyApps.filter { app ->
+            (ui.policyShowSystemApps || !app.isSystem) &&
+                (
+                    query.isEmpty() ||
+                        app.label.lowercase().contains(query) ||
+                        app.packageName.lowercase().contains(query)
+                    )
+        }
+    }
+    var pendingChange by remember { mutableStateOf<PendingPolicyChange?>(null) }
+
+    fun requestChange(app: ManagedApp, kind: PolicyKind, restricted: Boolean) {
+        if (app.isSystem) {
+            pendingChange = PendingPolicyChange(app, kind, restricted)
+            return
+        }
+        applyPolicyChange(viewModel, app, kind, restricted)
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        ShizukuStatusCard(shizuku = shizuku, viewModel = viewModel)
+        if (shizuku.permissionGranted) {
+            PolicyHintCard()
+            OutlinedTextField(
+                value = ui.policyQuery,
+                onValueChange = viewModel::setPolicyQuery,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                placeholder = { Text("搜索应用名或包名") },
+                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                singleLine = true
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("显示系统应用", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = ui.policyShowSystemApps,
+                    onCheckedChange = viewModel::setPolicyShowSystemApps
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    "已限制 ${ui.policyApps.count { it.backgroundRestricted }} 个 · 显示 " +
+                        "${filteredApps.size} / ${ui.policyApps.size}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.End
+                )
+            }
+            HorizontalDivider()
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                when {
+                    ui.policyLoading -> Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+
+                    ui.policyApps.isEmpty() -> EmptyHint(
+                        if (ui.policyHasLoaded) {
+                            "没有可管理的应用"
+                        } else {
+                            "点击右上角刷新加载所有已安装应用"
+                        }
+                    )
+
+                    filteredApps.isEmpty() -> EmptyHint("没有匹配的应用")
+
+                    else -> LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(filteredApps, key = { it.packageName }) { app ->
+                            PolicyRow(
+                                app = app,
+                                updating = app.packageName in ui.policyUpdating,
+                                onToggleActivity = {
+                                    requestChange(app, PolicyKind.BACKGROUND_ACTIVITY, it)
+                                },
+                                onToggleData = {
+                                    requestChange(app, PolicyKind.BACKGROUND_DATA, it)
+                                }
+                            )
+                            HorizontalDivider()
+                        }
+                    }
+                }
+            }
+        } else {
+            EmptyHint("获得 Shizuku 权限后，这里可以批量管理所有应用的后台活动与后台数据")
+        }
+    }
+
+    val change = pendingChange
+    if (change != null) {
+        AlertDialog(
+            onDismissRequest = { pendingChange = null },
+            title = { Text("修改系统应用") },
+            text = {
+                Text(
+                    "${change.app.label} 是系统应用，修改其" +
+                        (if (change.kind == PolicyKind.BACKGROUND_ACTIVITY) "后台活动" else "后台数据") +
+                        "策略可能影响系统功能。确定继续吗？"
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingChange = null
+                    applyPolicyChange(viewModel, change.app, change.kind, change.restricted)
+                }) {
+                    Text("确定修改")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingChange = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+private enum class PolicyKind { BACKGROUND_ACTIVITY, BACKGROUND_DATA }
+
+private data class PendingPolicyChange(
+    val app: ManagedApp,
+    val kind: PolicyKind,
+    val restricted: Boolean
+)
+
+private fun applyPolicyChange(
+    viewModel: MainViewModel,
+    app: ManagedApp,
+    kind: PolicyKind,
+    restricted: Boolean
+) {
+    when (kind) {
+        PolicyKind.BACKGROUND_ACTIVITY -> viewModel.setBackgroundActivity(app, restricted)
+        PolicyKind.BACKGROUND_DATA -> viewModel.setBackgroundData(app, restricted)
+    }
+}
+
+@Composable
+private fun PolicyHintCard() {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Text("后台策略（通过 Shizuku 设置）", style = MaterialTheme.typography.titleSmall)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "限制后台活动：应用不再持续在后台运行，但仍可能被推送等事件唤醒，可能影响通知与同步。\n" +
+                    "限制后台数据：仅限制后台移动数据，Wi-Fi 与前台使用不受影响。\n" +
+                    "修改系统应用前会再次确认。",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+    }
+}
+
+@Composable
+private fun PolicyRow(
+    app: ManagedApp,
+    updating: Boolean,
+    onToggleActivity: (Boolean) -> Unit,
+    onToggleData: (Boolean) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val icon = app.icon
+            if (icon != null) {
+                Image(
+                    bitmap = icon,
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = app.label,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (app.isSystem) {
+                        Spacer(Modifier.width(6.dp))
+                        SystemBadge()
+                    }
+                }
+                Text(
+                    text = app.packageName,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 56.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "限制后台活动",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f)
+            )
+            Switch(
+                checked = app.backgroundRestricted,
+                enabled = !updating,
+                onCheckedChange = onToggleActivity
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 56.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "限制后台数据",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f)
+            )
+            Switch(
+                checked = app.backgroundDataRestricted,
+                enabled = !updating,
+                onCheckedChange = onToggleData
+            )
         }
     }
 }

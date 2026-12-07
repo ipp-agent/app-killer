@@ -6,6 +6,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.appkiller.alarm.TaskScheduler
 import com.appkiller.data.AppRepository
+import com.appkiller.data.BackgroundPolicyRepository
+import com.appkiller.data.ManagedApp
 import com.appkiller.data.RunningApp
 import com.appkiller.data.ScheduledTask
 import com.appkiller.data.TaskStore
@@ -29,6 +31,12 @@ data class UiState(
     val showSystemApps: Boolean = true,
     val exactAlarmAllowed: Boolean = true,
     val hasLoaded: Boolean = false,
+    val policyApps: List<ManagedApp> = emptyList(),
+    val policyLoading: Boolean = false,
+    val policyHasLoaded: Boolean = false,
+    val policyQuery: String = "",
+    val policyShowSystemApps: Boolean = false,
+    val policyUpdating: Set<String> = emptySet(),
     val message: String? = null
 )
 
@@ -36,11 +44,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val repository = AppRepository(appContext)
+    private val policyRepository = BackgroundPolicyRepository(appContext)
     private val store = TaskStore.get(appContext)
     private val preferences = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _ui = MutableStateFlow(
-        UiState(showSystemApps = preferences.getBoolean(KEY_SHOW_SYSTEM_APPS, true))
+        UiState(
+            showSystemApps = preferences.getBoolean(KEY_SHOW_SYSTEM_APPS, true),
+            policyShowSystemApps = preferences.getBoolean(KEY_POLICY_SHOW_SYSTEM_APPS, false)
+        )
     )
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
@@ -58,7 +70,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ShizukuManager.state.collect { state ->
                 val newlyGranted = state.permissionGranted && !permissionGrantedBefore
                 permissionGrantedBefore = state.permissionGranted
-                if (newlyGranted) refreshApps()
+                if (newlyGranted) {
+                    refreshApps()
+                    refreshPolicyApps()
+                }
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -108,6 +123,127 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             }
+        }
+    }
+
+    fun refreshAll() {
+        refreshApps()
+        refreshPolicyApps()
+    }
+
+    fun refreshPolicyApps() {
+        if (!ShizukuManager.state.value.permissionGranted) {
+            _ui.update {
+                it.copy(policyApps = emptyList(), policyLoading = false, policyHasLoaded = false)
+            }
+            return
+        }
+        viewModelScope.launch {
+            _ui.update { it.copy(policyLoading = true) }
+            val result = runCatching {
+                withContext(Dispatchers.IO) { policyRepository.loadApps() }
+            }
+            if (result.isSuccess) {
+                _ui.update {
+                    it.copy(
+                        policyApps = result.getOrDefault(emptyList()),
+                        policyLoading = false,
+                        policyHasLoaded = true
+                    )
+                }
+            } else {
+                _ui.update {
+                    it.copy(
+                        policyLoading = false,
+                        message = "读取后台策略失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun setPolicyQuery(query: String) = _ui.update { it.copy(policyQuery = query) }
+
+    fun setPolicyShowSystemApps(show: Boolean) {
+        preferences.edit().putBoolean(KEY_POLICY_SHOW_SYSTEM_APPS, show).apply()
+        _ui.update { it.copy(policyShowSystemApps = show) }
+    }
+
+    fun setBackgroundActivity(app: ManagedApp, restricted: Boolean) {
+        if (app.packageName in _ui.value.policyUpdating) return
+        updatePolicyApp(app.packageName) { it.copy(backgroundRestricted = restricted) }
+        _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                try {
+                    if (!ShizukuShell.hasPermission()) {
+                        throw IllegalStateException("未获得 Shizuku 授权")
+                    }
+                    policyRepository.setBackgroundRestricted(app.packageName, restricted)
+                } catch (t: Throwable) {
+                    t.message ?: "未知错误"
+                }
+            }
+            if (error == null) {
+                _ui.update {
+                    it.copy(
+                        policyUpdating = it.policyUpdating - app.packageName,
+                        message = "${app.label}：已${if (restricted) "限制" else "恢复"}后台活动"
+                    )
+                }
+            } else {
+                updatePolicyApp(app.packageName) { it.copy(backgroundRestricted = !restricted) }
+                _ui.update {
+                    it.copy(
+                        policyUpdating = it.policyUpdating - app.packageName,
+                        message = "修改 ${app.label} 失败：$error"
+                    )
+                }
+            }
+        }
+    }
+
+    fun setBackgroundData(app: ManagedApp, restricted: Boolean) {
+        if (app.packageName in _ui.value.policyUpdating) return
+        updatePolicyApp(app.packageName) { it.copy(backgroundDataRestricted = restricted) }
+        _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
+        viewModelScope.launch {
+            val error = withContext(Dispatchers.IO) {
+                try {
+                    if (!ShizukuShell.hasPermission()) {
+                        throw IllegalStateException("未获得 Shizuku 授权")
+                    }
+                    policyRepository.setBackgroundDataRestricted(app.uid, restricted)
+                } catch (t: Throwable) {
+                    t.message ?: "未知错误"
+                }
+            }
+            if (error == null) {
+                _ui.update {
+                    it.copy(
+                        policyUpdating = it.policyUpdating - app.packageName,
+                        message = "${app.label}：已${if (restricted) "限制" else "允许"}后台移动数据"
+                    )
+                }
+            } else {
+                updatePolicyApp(app.packageName) { it.copy(backgroundDataRestricted = !restricted) }
+                _ui.update {
+                    it.copy(
+                        policyUpdating = it.policyUpdating - app.packageName,
+                        message = "修改 ${app.label} 失败：$error"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun updatePolicyApp(packageName: String, transform: (ManagedApp) -> ManagedApp) {
+        _ui.update { state ->
+            state.copy(
+                policyApps = state.policyApps.map {
+                    if (it.packageName == packageName) transform(it) else it
+                }
+            )
         }
     }
 
@@ -191,5 +327,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         private const val PREFS_NAME = "app_settings"
         private const val KEY_SHOW_SYSTEM_APPS = "show_system_apps"
+        private const val KEY_POLICY_SHOW_SYSTEM_APPS = "policy_show_system_apps"
     }
 }
