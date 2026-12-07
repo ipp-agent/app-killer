@@ -11,6 +11,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -689,46 +690,81 @@ private fun PolicyRow(
             }
         }
         Spacer(Modifier.height(2.dp))
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 56.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(start = 56.dp, end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text(
-                "限制活动",
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1
-            )
-            Spacer(Modifier.width(4.dp))
-            Switch(
-                checked = app.backgroundMode == BackgroundMode.RESTRICTED,
-                enabled = !updating,
-                onCheckedChange = onToggleActivity
-            )
-            Spacer(Modifier.width(16.dp))
-            Text(
-                "限制数据",
-                style = MaterialTheme.typography.labelSmall,
-                maxLines = 1
-            )
-            Spacer(Modifier.width(4.dp))
-            Switch(
-                checked = app.backgroundDataRestricted,
-                enabled = !updating,
-                onCheckedChange = onToggleData
-            )
-            Spacer(Modifier.weight(1f))
-            TextButton(
-                onClick = onUnrestrict,
-                enabled = !updating &&
-                    (app.backgroundMode != BackgroundMode.UNRESTRICTED ||
-                        app.backgroundDataRestricted),
-                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-            ) {
-                Text("不限制后台", style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                PolicyChip(
+                    text = "限制活动",
+                    active = app.backgroundMode == BackgroundMode.RESTRICTED,
+                    enabled = !updating,
+                    onClick = { onToggleActivity(app.backgroundMode != BackgroundMode.RESTRICTED) },
+                    modifier = Modifier.weight(1f)
+                )
+                PolicyChip(
+                    text = "限制数据",
+                    active = app.backgroundDataRestricted,
+                    enabled = !updating,
+                    onClick = { onToggleData(!app.backgroundDataRestricted) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                PolicyChip(
+                    text = "不限制后台",
+                    active = app.backgroundMode == BackgroundMode.UNRESTRICTED &&
+                        !app.backgroundDataRestricted,
+                    enabled = !updating &&
+                        (app.backgroundMode != BackgroundMode.UNRESTRICTED ||
+                            app.backgroundDataRestricted),
+                    onClick = onUnrestrict,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(Modifier.weight(1f))
             }
         }
+    }
+}
+
+@Composable
+private fun PolicyChip(
+    text: String,
+    active: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = modifier
+            .height(30.dp)
+            .clip(shape)
+            .background(
+                if (active) {
+                    MaterialTheme.colorScheme.secondaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant
+                }
+            )
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = (
+                if (active) {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                ).copy(alpha = if (enabled) 1f else 0.4f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
