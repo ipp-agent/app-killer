@@ -101,7 +101,7 @@ fun MainScreen(viewModel: MainViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var scheduleTarget by remember { mutableStateOf<RunningApp?>(null) }
-    var policyQuickTarget by remember { mutableStateOf<ManagedApp?>(null) }
+    var policyQuickTarget by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -157,7 +157,7 @@ fun MainScreen(viewModel: MainViewModel) {
                     selected = selectedTab == 1,
                     onClick = {
                         selectedTab = 1
-                        if (shizuku.permissionGranted && !ui.policyHasLoaded && !ui.policyLoading) {
+                        if (shizuku.permissionGranted && !ui.policyLoading) {
                             viewModel.refreshPolicyApps()
                         }
                     },
@@ -176,19 +176,9 @@ fun MainScreen(viewModel: MainViewModel) {
                     viewModel = viewModel,
                     onSchedule = { scheduleTarget = it },
                     onManagePolicy = { running ->
-                        val managed = ui.policyApps.firstOrNull {
-                            it.packageName == running.packageName
-                        }
-                        if (managed != null) {
-                            policyQuickTarget = managed
-                        } else {
-                            // Policy data is not loaded yet (or the read failed): fall back to the
-                            // policy tab filtered to this app.
-                            selectedTab = 1
-                            viewModel.setPolicyQuery(running.packageName)
-                            if (shizuku.permissionGranted && !ui.policyHasLoaded) {
-                                viewModel.refreshPolicyApps()
-                            }
+                        policyQuickTarget = running.packageName
+                        if (shizuku.permissionGranted && !ui.policyLoading) {
+                            viewModel.refreshPolicyApps()
                         }
                     }
                 )
@@ -213,7 +203,9 @@ fun MainScreen(viewModel: MainViewModel) {
         )
     }
 
-    val quickTarget = policyQuickTarget
+    val quickTarget = policyQuickTarget?.takeIf { shizuku.permissionGranted }?.let { packageName ->
+        ui.policyApps.firstOrNull { it.packageName == packageName }
+    }?.takeUnless { ui.policyLoading }
     if (quickTarget != null) {
         PolicyDetailHost(
             app = quickTarget,
@@ -744,7 +736,7 @@ private fun PolicyChip(
             .clip(shape)
             .background(
                 if (active) {
-                    MaterialTheme.colorScheme.secondaryContainer
+                    MaterialTheme.colorScheme.primaryContainer
                 } else {
                     MaterialTheme.colorScheme.surfaceVariant
                 }
@@ -757,7 +749,7 @@ private fun PolicyChip(
             style = MaterialTheme.typography.labelSmall,
             color = (
                 if (active) {
-                    MaterialTheme.colorScheme.onSecondaryContainer
+                    MaterialTheme.colorScheme.onPrimaryContainer
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 }
