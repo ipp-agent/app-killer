@@ -99,6 +99,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 exactAlarmAllowed = TaskScheduler.canScheduleExactAlarms(appContext)
             )
         }
+        if (ShizukuManager.state.value.permissionGranted &&
+            _ui.value.policyHasLoaded &&
+            !_ui.value.policyLoading
+        ) {
+            refreshPolicyApps()
+        }
     }
 
     fun requestShizukuPermission() {
@@ -149,8 +155,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
+        _ui.update { it.copy(policyLoading = true) }
         viewModelScope.launch {
-            _ui.update { it.copy(policyLoading = true) }
             val result = runCatching {
                 withContext(Dispatchers.IO) { policyRepository.loadApps() }
             }
@@ -170,7 +176,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 _ui.update {
                     it.copy(
+                        policyApps = emptyList(),
                         policyLoading = false,
+                        policyHasLoaded = false,
                         message = "读取后台策略失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
                     )
                 }

@@ -266,15 +266,18 @@ class BackgroundPolicyRepository(private val context: Context) {
         }.toSet()
     }
 
-    /** A missing netpolicy list is treated as "nothing restricted" so the list still works. */
+    /** Reads the UID blacklist used to determine each app's background-data policy. */
     private fun queryBackgroundDataRestrictedUids(): Set<Int> {
         val result = ShizukuShell.exec(
             "cmd netpolicy list restrict-background-blacklist",
             QUERY_TIMEOUT_MS
         )
-        if (!result.success) return emptySet()
+        if (!result.success) {
+            throw IllegalStateException("无法读取后台数据状态：${describe(result)}")
+        }
         return result.stdout.lineSequence()
-            .mapNotNull { UID_LINE.matchEntire(it.trim())?.groupValues?.get(1)?.toIntOrNull() }
+            .flatMap { line -> UID_LINE.findAll(line).map { it.groupValues[1] } }
+            .mapNotNull { it.toIntOrNull() }
             .toSet()
     }
 
