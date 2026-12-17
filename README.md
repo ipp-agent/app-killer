@@ -18,7 +18,7 @@
 - **内存标签页**：
   - 系统内存概览：已用 / 可用 / 空闲 / 缓存、总内存、交换分区、低内存阈值（来自 `/proc/meminfo`，无 Shizuku 时降级为 `ActivityManager.MemoryInfo`）；
   - 内存走势图：前台每 2 秒采样一次并绘制折线面积图（保留最近约 5 分钟），标出低内存阈值虚线；
-  - 应用内存占用排行：按应用聚合 PSS（`smaps_rollup` 优先，Android 8 回退 `dumpsys meminfo`），显示占比条、进程数与系统标记。
+  - 应用内存占用排行：按应用聚合 PSS（优先解析 `dumpsys meminfo` 的 `Total PSS by process:`，部分 ROM 不可用时回退 `smaps_rollup`），显示占比条、进程数与系统标记。
 - **定时关闭**：
   - 单次：N 分钟后关闭（1 ～ 10080 分钟）；
   - 每天：指定 `HH:mm` 每天关闭；
@@ -130,8 +130,8 @@
 | 定时 | `AlarmManager.setExactAndAllowWhileIdle`（未授权精确闹钟时 `setAndAllowWhileIdle`）；`BroadcastReceiver` + `goAsync()` 在后台线程执行；每日任务执行后重排下一天 |
 | 持久化 | `SharedPreferences` 中的 JSON 数组（任务列表 + 自增 ID），接收器写入使用 `commit()` |
 | 开机恢复 | `BootReceiver` 监听 `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` 重排全部任务 |
-| UI | 单 Activity + Compose：顶部状态卡、Tab（运行中应用 / 内存 / 后台策略 / 定时任务）、搜索、列表、创建任务对话框 |
-| 内存读取 | `/proc/meminfo` 解析系统内存；`ps` + `grep -H '^Pss:' /proc/[0-9]*/smaps_rollup` 计算进程 PSS（回退 `dumpsys meminfo` 的 `Total PSS by process:`），按包名聚合；纯解析逻辑在 `MemoryParsers` 中有 JVM 单元测试（CI 执行 `testDebugUnitTest`） |
+| UI | 单 Activity + Compose：顶部状态卡 + 底部导航栏（运行中 / 内存 / 策略 / 定时任务），支持左右滑动切换页面；搜索、列表、创建任务对话框 |
+| 内存读取 | `/proc/meminfo` 解析系统内存；`dumpsys meminfo` 的 `Total PSS by process:` 计算进程 PSS（回退 `ps` + `grep -H '^Pss:' /proc/[0-9]*/smaps_rollup`），按包名聚合；纯解析逻辑在 `MemoryParsers` 中有 JVM 单元测试（CI 执行 `testDebugUnitTest`） |
 
 ---
 

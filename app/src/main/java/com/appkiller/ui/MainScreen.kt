@@ -28,16 +28,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -53,6 +58,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -61,8 +68,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -73,6 +78,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -105,6 +111,7 @@ import com.appkiller.data.TaskType
 import com.appkiller.data.formatBytes
 import com.appkiller.shizuku.ShizukuManager
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
@@ -115,6 +122,11 @@ import kotlin.math.roundToInt
 private val DATE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
 private const val MEMORY_SAMPLE_INTERVAL_MS = 2_000L
+private const val TAB_COUNT = 4
+private const val TAB_RUNNING = 0
+private const val TAB_MEMORY = 1
+private const val TAB_POLICY = 2
+private const val TAB_TASKS = 3
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -122,7 +134,8 @@ fun MainScreen(viewModel: MainViewModel) {
     val ui by viewModel.ui.collectAsState()
     val shizuku by ShizukuManager.state.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val pagerState = rememberPagerState(pageCount = { TAB_COUNT })
+    val scope = rememberCoroutineScope()
     var scheduleTarget by remember { mutableStateOf<RunningApp?>(null) }
     var policyQuickTarget by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
@@ -149,6 +162,15 @@ fun MainScreen(viewModel: MainViewModel) {
         viewModel.consumeMessage()
     }
 
+    LaunchedEffect(pagerState.currentPage) {
+        if (pagerState.currentPage == TAB_POLICY &&
+            shizuku.permissionGranted &&
+            !ui.policyLoading
+        ) {
+            viewModel.refreshPolicyApps()
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -163,42 +185,52 @@ fun MainScreen(viewModel: MainViewModel) {
                 }
             )
         },
+        bottomBar = {
+            NavigationBar {
+                NavigationBarItem(
+                    selected = pagerState.currentPage == TAB_RUNNING,
+                    onClick = {
+                        scope.launch { pagerState.animateScrollToPage(TAB_RUNNING) }
+                    },
+                    icon = { Icon(Icons.Default.PlayArrow, contentDescription = null) },
+                    label = { Text("运行中") }
+                )
+                NavigationBarItem(
+                    selected = pagerState.currentPage == TAB_MEMORY,
+                    onClick = {
+                        scope.launch { pagerState.animateScrollToPage(TAB_MEMORY) }
+                    },
+                    icon = { Icon(Icons.Default.Info, contentDescription = null) },
+                    label = { Text("内存") }
+                )
+                NavigationBarItem(
+                    selected = pagerState.currentPage == TAB_POLICY,
+                    onClick = {
+                        scope.launch { pagerState.animateScrollToPage(TAB_POLICY) }
+                    },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                    label = { Text("策略") }
+                )
+                NavigationBarItem(
+                    selected = pagerState.currentPage == TAB_TASKS,
+                    onClick = {
+                        scope.launch { pagerState.animateScrollToPage(TAB_TASKS) }
+                    },
+                    icon = { Icon(Icons.Default.DateRange, contentDescription = null) },
+                    label = { Text("定时任务") }
+                )
+            }
+        },
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
-        Column(
+        HorizontalPager(
+            state = pagerState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-        ) {
-            TabRow(selectedTabIndex = selectedTab) {
-                Tab(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    text = { Text("运行中应用") }
-                )
-                Tab(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    text = { Text("内存") }
-                )
-                Tab(
-                    selected = selectedTab == 2,
-                    onClick = {
-                        selectedTab = 2
-                        if (shizuku.permissionGranted && !ui.policyLoading) {
-                            viewModel.refreshPolicyApps()
-                        }
-                    },
-                    text = { Text("后台策略") }
-                )
-                Tab(
-                    selected = selectedTab == 3,
-                    onClick = { selectedTab = 3 },
-                    text = { Text("定时任务 (${ui.tasks.size})") }
-                )
-            }
-            when (selectedTab) {
-                0 -> AppListTab(
+        ) { page ->
+            when (page) {
+                TAB_RUNNING -> AppListTab(
                     ui = ui,
                     shizuku = shizuku,
                     viewModel = viewModel,
@@ -211,8 +243,8 @@ fun MainScreen(viewModel: MainViewModel) {
                     }
                 )
 
-                1 -> MemoryTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
-                2 -> PolicyTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
+                TAB_MEMORY -> MemoryTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
+                TAB_POLICY -> PolicyTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
                 else -> TaskListTab(ui = ui, viewModel = viewModel)
             }
         }
@@ -1576,19 +1608,31 @@ private fun MemoryTab(
         if (info == null) {
             if (ui.memoryLoading || !ui.memoryHasLoaded) {
                 Box(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
                     contentAlignment = Alignment.Center
                 ) {
                     CircularProgressIndicator()
                 }
             } else {
-                EmptyHint("无法读取系统内存信息，请确认 Shizuku 已授权后重试")
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) {
+                    EmptyHint("无法读取系统内存信息，请确认 Shizuku 已授权后重试")
+                }
             }
         } else {
             val maxAppBytes = remember(ui.memoryApps) {
                 ui.memoryApps.maxOfOrNull { it.pssBytes } ?: 1L
             }
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
                 item { MemorySummaryCard(info = info) }
                 item { MemoryTrendCard(info = info, samples = ui.memoryHistory) }
                 item {

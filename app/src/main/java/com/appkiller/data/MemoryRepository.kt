@@ -13,8 +13,10 @@ import com.appkiller.shizuku.ShizukuShell
  * Reads system memory (/proc/meminfo) and per-app proportional memory (PSS) through Shizuku,
  * with Android-framework fallbacks when the shell is unavailable.
  *
- * Per-process PSS comes from `/proc/<pid>/smaps_rollup` (fast, single grep), falling back to the
- * `Total PSS by process:` table of `dumpsys meminfo` on devices without smaps_rollup (Android 8).
+ * Per-process PSS comes from the `Total PSS by process:` table of `dumpsys meminfo`, which the
+ * shell user can read for every process. `/proc/<pid>/smaps_rollup` is only tried as a fallback:
+ * on Android 9+ it is not readable by the shell user for other apps' processes, so it usually
+ * only covers a handful of processes.
  *
  * All methods are blocking and must be called from a background thread.
  */
@@ -78,10 +80,10 @@ class MemoryRepository(private val context: Context) {
     /** Aggregated PSS per installed package. Empty when memory cannot be read. */
     fun loadPackageMemory(): Map<String, PackageMemory> {
         if (!ShizukuShell.hasPermission()) return emptyMap()
-        val bySmaps = loadProcessPssBySmaps()
-        if (bySmaps.isNotEmpty()) return aggregate(bySmaps)
         val byDumpsys = loadProcessPssByDumpsys()
         if (byDumpsys.isNotEmpty()) return aggregate(byDumpsys)
+        val bySmaps = loadProcessPssBySmaps()
+        if (bySmaps.isNotEmpty()) return aggregate(bySmaps)
         return emptyMap()
     }
 
@@ -114,7 +116,7 @@ class MemoryRepository(private val context: Context) {
         return apps.sortedByDescending { it.pssBytes }
     }
 
-    /** Fast path: `ps` pid/name table joined with PSS from `/proc/<pid>/smaps_rollup`. */
+    /** Fallback path: `ps` pid/name table joined with PSS from `/proc/<pid>/smaps_rollup`. */
     private fun loadProcessPssBySmaps(): Map<String, Long> {
         val entries = loadProcessEntries()
         if (entries.isEmpty()) return emptyMap()
@@ -145,7 +147,7 @@ class MemoryRepository(private val context: Context) {
         return emptyList()
     }
 
-    /** Fallback for Android 8 kernels without smaps_rollup: parse `dumpsys meminfo`. */
+    /** Primary path: parse the `Total PSS by process:` table of `dumpsys meminfo`. */
     private fun loadProcessPssByDumpsys(): Map<String, Long> {
         return runCatching {
             val result = ShizukuShell.exec("dumpsys meminfo", DUMPSYS_TIMEOUT_MS)

@@ -663,7 +663,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_POLICY_SHOW_SYSTEM_APPS = "policy_show_system_apps"
         private const val KEY_POLICY_HIDE_CHECKED = "policy_hide_checked"
         private const val KEY_POLICY_CHECKED = "policy_checked"
-        private const val MEMORY_APPS_REFRESH_MS = 10_000L
+        private const val MEMORY_APPS_REFRESH_MS = 15_000L
         private const val MAX_MEMORY_SAMPLES = 150
     }
 }
