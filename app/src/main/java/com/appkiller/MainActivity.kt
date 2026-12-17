@@ -39,6 +39,11 @@ class MainActivity : ComponentActivity() {
         viewModel.onResume()
     }
 
+    override fun onPause() {
+        super.onPause()
+        viewModel.onPause()
+    }
+
     /** Shown instead of the UI so the previous crash can be read/screenshotted even if it recurs. */
     private fun showCrashReport(report: String) {
         val textView = TextView(this).apply {

@@ -18,11 +18,15 @@ import com.appkiller.shizuku.ShizukuShell
 class AppRepository(private val context: Context) {
 
     private val packageManager: PackageManager = context.packageManager
+    private val memoryRepository = MemoryRepository(context)
 
     @Suppress("DEPRECATION")
     fun loadRunningApps(): List<RunningApp> {
         val processNames = loadProcessNames()
         val processCounts = countByPackage(processNames)
+        // Memory is best effort: the list still works when PSS cannot be read.
+        val memoryByPackage = runCatching { memoryRepository.loadPackageMemory() }
+            .getOrDefault(emptyMap())
 
         val apps = ArrayList<RunningApp>(processCounts.size)
         processCounts.forEach { (packageName, processCount) ->
@@ -43,7 +47,8 @@ class AppRepository(private val context: Context) {
                     label = label,
                     isSystem = isSystem,
                     processCount = processCount,
-                    icon = loadIcon(packageName)
+                    icon = loadIcon(packageName),
+                    memoryBytes = memoryByPackage[packageName]?.pssBytes ?: 0L
                 )
             )
         }
@@ -139,17 +144,10 @@ class AppRepository(private val context: Context) {
         return "$label: $status，输出：${output.take(160)}"
     }
 
-    private fun resolvePackage(processName: String): String? {
-        var candidate = processName
-        var attempts = 0
-        while (candidate.contains('.') && attempts <= 2) {
-            val found = runCatching { packageManager.getPackageInfo(candidate, 0) }.isSuccess
-            if (found) return candidate
-            candidate = candidate.substringBeforeLast('.')
-            attempts++
+    private fun resolvePackage(processName: String): String? =
+        MemoryParsers.resolvePackageName(processName) { candidate ->
+            runCatching { packageManager.getPackageInfo(candidate, 0) }.isSuccess
         }
-        return null
-    }
 
     private fun loadIcon(packageName: String): ImageBitmap? = runCatching {
         packageManager.getApplicationIcon(packageName).toBitmap(96, 96).asImageBitmap()

@@ -8,9 +8,11 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,23 +29,29 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -70,6 +78,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -78,20 +93,28 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 
+import com.appkiller.data.AppMemory
 import com.appkiller.data.BackgroundMode
 import com.appkiller.data.ManagedApp
+import com.appkiller.data.MemorySample
 import com.appkiller.data.PolicyLogEntry
 import com.appkiller.data.RunningApp
 import com.appkiller.data.ScheduledTask
+import com.appkiller.data.SystemMemory
 import com.appkiller.data.TaskType
+import com.appkiller.data.formatBytes
 import com.appkiller.shizuku.ShizukuManager
+import kotlinx.coroutines.delay
 import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val DATE_TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+private val TIME_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+private const val MEMORY_SAMPLE_INTERVAL_MS = 2_000L
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -155,8 +178,13 @@ fun MainScreen(viewModel: MainViewModel) {
                 )
                 Tab(
                     selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("内存") }
+                )
+                Tab(
+                    selected = selectedTab == 2,
                     onClick = {
-                        selectedTab = 1
+                        selectedTab = 2
                         if (shizuku.permissionGranted && !ui.policyLoading) {
                             viewModel.refreshPolicyApps()
                         }
@@ -164,8 +192,8 @@ fun MainScreen(viewModel: MainViewModel) {
                     text = { Text("后台策略") }
                 )
                 Tab(
-                    selected = selectedTab == 2,
-                    onClick = { selectedTab = 2 },
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
                     text = { Text("定时任务 (${ui.tasks.size})") }
                 )
             }
@@ -183,7 +211,8 @@ fun MainScreen(viewModel: MainViewModel) {
                     }
                 )
 
-                1 -> PolicyTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
+                1 -> MemoryTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
+                2 -> PolicyTab(ui = ui, shizuku = shizuku, viewModel = viewModel)
                 else -> TaskListTab(ui = ui, viewModel = viewModel)
             }
         }
@@ -225,6 +254,7 @@ private fun AppListTab(
     onManagePolicy: (RunningApp) -> Unit
 ) {
     var killTarget by remember { mutableStateOf<RunningApp?>(null) }
+    var clearDialogVisible by remember { mutableStateOf(false) }
     val filteredApps = remember(ui.runningApps, ui.query, ui.showSystemApps) {
         val query = ui.query.trim().lowercase()
         ui.runningApps.filter { app ->
@@ -235,6 +265,13 @@ private fun AppListTab(
                         app.packageName.lowercase().contains(query)
                     )
         }
+    }
+    // One-click clear only targets third-party apps that are not locked.
+    val clearTargets = remember(ui.runningApps, ui.lockedPackages) {
+        ui.runningApps.filter { !it.isSystem && it.packageName !in ui.lockedPackages }
+    }
+    val lockedRunningCount = remember(ui.runningApps, ui.lockedPackages) {
+        ui.runningApps.count { it.packageName in ui.lockedPackages }
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -253,6 +290,7 @@ private fun AppListTab(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -267,8 +305,45 @@ private fun AppListTab(
                     onClick = { viewModel.setConfirmBeforeKill(!ui.confirmBeforeKill) },
                     label = { Text("强杀前确认") }
                 )
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
+                    selected = ui.confirmBeforeClear,
+                    onClick = { viewModel.setConfirmBeforeClear(!ui.confirmBeforeClear) },
+                    label = { Text("清后台前确认") }
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = {
+                        if (ui.confirmBeforeClear) {
+                            clearDialogVisible = true
+                        } else {
+                            viewModel.clearBackground(clearTargets)
+                        }
+                    },
+                    enabled = !ui.clearing && clearTargets.isNotEmpty(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    if (ui.clearing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = LocalContentColor.current
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("清理中…")
+                    } else {
+                        Text("一键清后台 (${clearTargets.size})")
+                    }
+                }
                 Text(
-                    "显示 ${filteredApps.size}/${ui.runningApps.size}",
+                    "显示 ${filteredApps.size}/${ui.runningApps.size}" +
+                        (if (lockedRunningCount > 0) " · 已锁定 $lockedRunningCount" else ""),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.End,
@@ -307,6 +382,13 @@ private fun AppListTab(
                         items(filteredApps, key = { it.packageName }) { app ->
                             AppRow(
                                 app = app,
+                                locked = app.packageName in ui.lockedPackages,
+                                onToggleLock = {
+                                    viewModel.setLocked(
+                                        app.packageName,
+                                        app.packageName !in ui.lockedPackages
+                                    )
+                                },
                                 onKill = {
                                     if (ui.confirmBeforeKill) {
                                         killTarget = app
@@ -332,7 +414,15 @@ private fun AppListTab(
         AlertDialog(
             onDismissRequest = { killTarget = null },
             title = { Text("强制停止") },
-            text = { Text("确定要结束「${target.label}」的所有进程吗？") },
+            text = {
+                Text(
+                    if (target.packageName in ui.lockedPackages) {
+                        "「${target.label}」已锁定（一键清后台会跳过它）。确定仍要单独结束它的所有进程吗？"
+                    } else {
+                        "确定要结束「${target.label}」的所有进程吗？"
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     killTarget = null
@@ -348,6 +438,165 @@ private fun AppListTab(
             }
         )
     }
+
+    if (clearDialogVisible) {
+        ClearBackgroundDialog(
+            runningApps = ui.runningApps,
+            lockedPackages = ui.lockedPackages,
+            onDismiss = { clearDialogVisible = false },
+            onConfirm = { targets ->
+                clearDialogVisible = false
+                viewModel.clearBackground(targets)
+            }
+        )
+    }
+}
+
+@Composable
+private fun ClearBackgroundDialog(
+    runningApps: List<RunningApp>,
+    lockedPackages: Set<String>,
+    onDismiss: () -> Unit,
+    onConfirm: (List<RunningApp>) -> Unit
+) {
+    var includeSystem by rememberSaveable { mutableStateOf(false) }
+    val lockedApps = remember(runningApps, lockedPackages) {
+        runningApps.filter { it.packageName in lockedPackages }
+    }
+    val thirdPartyTargets = remember(runningApps, lockedPackages) {
+        runningApps.filter { !it.isSystem && it.packageName !in lockedPackages }
+    }
+    val systemTargets = remember(runningApps, lockedPackages) {
+        runningApps.filter { it.isSystem && it.packageName !in lockedPackages }
+    }
+    val targets = if (includeSystem) thirdPartyTargets + systemTargets else thirdPartyTargets
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("一键清后台") },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "将强制停止以下 ${targets.size} 个运行中的应用（已锁定的应用不会被清理）：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(8.dp))
+                if (targets.isEmpty()) {
+                    Text(
+                        "没有可清理的应用",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    targets.forEach { app ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val icon = app.icon
+                            if (icon != null) {
+                                Image(
+                                    bitmap = icon,
+                                    contentDescription = null,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = app.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (app.isSystem) {
+                                        Spacer(Modifier.width(4.dp))
+                                        SystemBadge()
+                                    }
+                                }
+                                Text(
+                                    text = app.packageName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = if (app.memoryBytes > 0L) formatBytes(app.memoryBytes) else "—",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                if (lockedApps.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider()
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "已锁定，不会清理（${lockedApps.size} 个）：" +
+                            lockedApps.joinToString("、") { it.label },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                if (systemTargets.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    HorizontalDivider()
+                    Spacer(Modifier.height(4.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = includeSystem,
+                            onCheckedChange = { includeSystem = it }
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "同时清理系统应用（${systemTargets.size} 个）",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                "默认只清理第三方应用；清理系统应用可能影响系统功能",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(targets) },
+                enabled = targets.isNotEmpty(),
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                )
+            ) {
+                Text("清理 ${targets.size} 个")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        }
+    )
 }
 
 @Composable
@@ -1173,6 +1422,8 @@ private fun ShizukuStatusCard(shizuku: ShizukuManager.State, viewModel: MainView
 @Composable
 private fun AppRow(
     app: RunningApp,
+    locked: Boolean,
+    onToggleLock: () -> Unit,
     onKill: () -> Unit,
     onSchedule: () -> Unit,
     onPolicy: () -> Unit
@@ -1180,7 +1431,7 @@ private fun AppRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         val icon = app.icon
@@ -1210,6 +1461,10 @@ private fun AppRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
+                if (locked) {
+                    Spacer(Modifier.width(6.dp))
+                    LockedBadge()
+                }
                 if (app.isSystem) {
                     Spacer(Modifier.width(6.dp))
                     SystemBadge()
@@ -1223,12 +1478,34 @@ private fun AppRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "进程数 ${app.processCount}",
+                text = if (app.memoryBytes > 0L) {
+                    "内存 ${formatBytes(app.memoryBytes)} · 进程数 ${app.processCount}"
+                } else {
+                    "进程数 ${app.processCount}"
+                },
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Spacer(Modifier.width(4.dp))
+        Spacer(Modifier.width(2.dp))
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onToggleLock),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = if (locked) "解锁 ${app.label}" else "锁定 ${app.label}",
+                tint = if (locked) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                },
+                modifier = Modifier.size(20.dp)
+            )
+        }
         TextButton(
             onClick = onKill,
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
@@ -1251,6 +1528,21 @@ private fun AppRow(
 }
 
 @Composable
+private fun LockedBadge() {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        shape = RoundedCornerShape(4.dp)
+    ) {
+        Text(
+            text = "已锁定",
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+        )
+    }
+}
+
+@Composable
 private fun SystemBadge() {
     Surface(
         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1262,6 +1554,494 @@ private fun SystemBadge() {
             style = MaterialTheme.typography.labelSmall,
             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
         )
+    }
+}
+
+@Composable
+private fun MemoryTab(
+    ui: UiState,
+    shizuku: ShizukuManager.State,
+    viewModel: MainViewModel
+) {
+    LaunchedEffect(Unit) {
+        while (true) {
+            viewModel.tickMemory()
+            delay(MEMORY_SAMPLE_INTERVAL_MS)
+        }
+    }
+
+    val info = ui.memoryInfo
+    Column(modifier = Modifier.fillMaxSize()) {
+        ShizukuStatusCard(shizuku = shizuku, viewModel = viewModel)
+        if (info == null) {
+            if (ui.memoryLoading || !ui.memoryHasLoaded) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator()
+                }
+            } else {
+                EmptyHint("无法读取系统内存信息，请确认 Shizuku 已授权后重试")
+            }
+        } else {
+            val maxAppBytes = remember(ui.memoryApps) {
+                ui.memoryApps.maxOfOrNull { it.pssBytes } ?: 1L
+            }
+            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                item { MemorySummaryCard(info = info) }
+                item { MemoryTrendCard(info = info, samples = ui.memoryHistory) }
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "应用内存占用（PSS）",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (ui.memoryAppsLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    }
+                }
+                when {
+                    ui.memoryApps.isEmpty() -> item {
+                        Text(
+                            text = when {
+                                ui.memoryAppsLoading -> "正在读取应用内存占用…"
+                                ui.memoryAppsHasLoaded -> "未获取到应用内存占用，可点击右上角刷新重试"
+                                else -> "获得 Shizuku 权限后显示各应用的内存占用"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                        )
+                    }
+
+                    else -> items(ui.memoryApps, key = { it.packageName }) { app ->
+                        MemoryAppRow(app = app, maxBytes = maxAppBytes)
+                        HorizontalDivider()
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemorySummaryCard(info: SystemMemory) {
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.Bottom) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "已用内存",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Text(
+                            formatBytes(info.usedBytes),
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "占用 ${(info.usedFraction * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(bottom = 3.dp)
+                        )
+                    }
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        "总内存",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        formatBytes(info.totalBytes),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            LinearProgressIndicator(
+                progress = { info.usedFraction },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(8.dp)
+                    .clip(RoundedCornerShape(4.dp)),
+                trackColor = MaterialTheme.colorScheme.surfaceVariant
+            )
+            Spacer(Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth()) {
+                MemoryStatCell("可用", formatBytes(info.availableBytes), Modifier.weight(1f))
+                MemoryStatCell("空闲", formatBytes(info.freeBytes), Modifier.weight(1f))
+                MemoryStatCell(
+                    "缓存",
+                    if (info.detailed) formatBytes(info.cacheBytes) else "—",
+                    Modifier.weight(1f)
+                )
+            }
+            if (info.swapTotalBytes > 0L || info.thresholdBytes > 0L) {
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider()
+                Spacer(Modifier.height(12.dp))
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    MemoryStatCell(
+                        "交换分区",
+                        if (info.swapTotalBytes > 0L) {
+                            "${formatBytes(info.swapUsedBytes)} / ${formatBytes(info.swapTotalBytes)}"
+                        } else {
+                            "无"
+                        },
+                        Modifier.weight(1f)
+                    )
+                    if (info.thresholdBytes > 0L) {
+                        MemoryStatCell(
+                            "低内存阈值",
+                            formatBytes(info.thresholdBytes),
+                            Modifier.weight(1f)
+                        )
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
+                }
+            }
+            if (!info.detailed) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "未获得 Shizuku 权限，仅显示系统基础内存数据",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoryStatCell(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier = modifier) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun MemoryTrendCard(info: SystemMemory, samples: List<MemorySample>) {
+    val primary = MaterialTheme.colorScheme.primary
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val errorColor = MaterialTheme.colorScheme.error
+    val surfaceColor = MaterialTheme.colorScheme.surface
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 4.dp)
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            val spanSeconds = if (samples.size >= 2) {
+                ((samples.last().timestamp - samples.first().timestamp) / 1000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "内存走势",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = if (spanSeconds >= 60L) {
+                        "最近 ${spanSeconds / 60} 分 ${spanSeconds % 60} 秒"
+                    } else {
+                        "最近 $spanSeconds 秒"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            if (samples.size < 2) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(112.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "正在采集内存数据…",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                val thresholdFraction = if (info.totalBytes > 0L &&
+                    info.thresholdBytes in 1 until info.totalBytes
+                ) {
+                    info.thresholdBytes.toFloat() / info.totalBytes
+                } else {
+                    null
+                }
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        modifier = Modifier.height(112.dp),
+                        verticalArrangement = Arrangement.SpaceBetween,
+                        horizontalAlignment = Alignment.End
+                    ) {
+                        Text(
+                            formatBytes(info.totalBytes),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            formatBytes(info.totalBytes / 2),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            "0",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(112.dp)
+                        ) {
+                            val total = info.totalBytes.coerceAtLeast(1L)
+                            val w = size.width
+                            val h = size.height
+                            val gridStroke = 1.dp.toPx()
+                            for (i in 0..4) {
+                                val y = h * i / 4f
+                                drawLine(
+                                    color = gridColor.copy(
+                                        alpha = if (i == 0 || i == 4) 0.9f else 0.45f
+                                    ),
+                                    start = Offset(0f, y),
+                                    end = Offset(w, y),
+                                    strokeWidth = gridStroke
+                                )
+                            }
+                            if (thresholdFraction != null) {
+                                val y = h * (1f - thresholdFraction)
+                                drawLine(
+                                    color = errorColor.copy(alpha = 0.7f),
+                                    start = Offset(0f, y),
+                                    end = Offset(w, y),
+                                    strokeWidth = gridStroke,
+                                    pathEffect = PathEffect.dashPathEffect(
+                                        floatArrayOf(10f, 10f),
+                                        0f
+                                    )
+                                )
+                            }
+                            val count = samples.size
+                            val stepX = w / (count - 1).toFloat()
+                            val points = samples.mapIndexed { index, sample ->
+                                val fraction = (sample.usedBytes.toFloat() / total)
+                                    .coerceIn(0f, 1f)
+                                Offset(index * stepX, h * (1f - fraction))
+                            }
+                            val fillPath = Path().apply {
+                                moveTo(points.first().x, h)
+                                points.forEach { lineTo(it.x, it.y) }
+                                lineTo(points.last().x, h)
+                                close()
+                            }
+                            drawPath(
+                                path = fillPath,
+                                brush = Brush.verticalGradient(
+                                    colors = listOf(
+                                        primary.copy(alpha = 0.32f),
+                                        primary.copy(alpha = 0.02f)
+                                    ),
+                                    startY = 0f,
+                                    endY = h
+                                )
+                            )
+                            val linePath = Path().apply {
+                                moveTo(points.first().x, points.first().y)
+                                for (i in 1 until points.size) {
+                                    lineTo(points[i].x, points[i].y)
+                                }
+                            }
+                            drawPath(
+                                path = linePath,
+                                color = primary,
+                                style = Stroke(
+                                    width = 2.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                    join = StrokeJoin.Round
+                                )
+                            )
+                            drawCircle(
+                                color = primary,
+                                radius = 4.dp.toPx(),
+                                center = points.last()
+                            )
+                            drawCircle(
+                                color = surfaceColor,
+                                radius = 1.8.dp.toPx(),
+                                center = points.last()
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = TIME_FORMATTER.format(
+                                    Instant.ofEpochMilli(samples.first().timestamp)
+                                        .atZone(ZoneId.systemDefault())
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                text = TIME_FORMATTER.format(
+                                    Instant.ofEpochMilli(samples.last().timestamp)
+                                        .atZone(ZoneId.systemDefault())
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "● 已用内存",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = primary
+                    )
+                    if (thresholdFraction != null) {
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            "- - 低内存阈值",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = errorColor
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "每 2 秒采样",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MemoryAppRow(app: AppMemory, maxBytes: Long) {
+    val fraction = if (maxBytes <= 0L) {
+        0f
+    } else {
+        (app.pssBytes.toFloat() / maxBytes).coerceIn(0f, 1f)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        val icon = app.icon
+        if (icon != null) {
+            Image(
+                bitmap = icon,
+                contentDescription = null,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = app.label,
+                    style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (app.isSystem) {
+                    Spacer(Modifier.width(6.dp))
+                    SystemBadge()
+                }
+            }
+            Text(
+                text = app.packageName,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(4.dp))
+            LinearProgressIndicator(
+                progress = { fraction },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp)),
+                trackColor = MaterialTheme.colorScheme.surfaceVariant
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(horizontalAlignment = Alignment.End) {
+            Text(
+                text = formatBytes(app.pssBytes),
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium
+            )
+            Text(
+                text = "${app.processCount} 个进程",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 

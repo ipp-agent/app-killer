@@ -7,5 +7,6 @@ data class RunningApp(
     val label: String,
     val isSystem: Boolean,
     val processCount: Int,
-    val icon: ImageBitmap?
+    val icon: ImageBitmap?,
+    val memoryBytes: Long = 0L
 )

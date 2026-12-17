@@ -12,8 +12,8 @@ android {
         applicationId = "com.appkiller"
         minSdk = 26
         targetSdk = 34
-        versionCode = 15
-        versionName = "2.3.1"
+        versionCode = 16
+        versionName = "2.4.0"
     }
 
     // Release signing is only configured when the CI provides a keystore, so local builds
@@ -87,4 +87,6 @@ dependencies {
     implementation("dev.rikka.shizuku:provider:13.1.5")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
 }

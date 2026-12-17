@@ -5,14 +5,18 @@ import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.appkiller.alarm.TaskScheduler
+import com.appkiller.data.AppMemory
 import com.appkiller.data.AppRepository
 import com.appkiller.data.BackgroundMode
 import com.appkiller.data.BackgroundPolicyRepository
 import com.appkiller.data.ManagedApp
+import com.appkiller.data.MemoryRepository
+import com.appkiller.data.MemorySample
 import com.appkiller.data.PolicyLogEntry
 import com.appkiller.data.PolicyLogStore
 import com.appkiller.data.RunningApp
 import com.appkiller.data.ScheduledTask
+import com.appkiller.data.SystemMemory
 import com.appkiller.data.TaskStore
 import com.appkiller.data.TaskType
 import com.appkiller.shizuku.ShizukuManager
@@ -44,6 +48,16 @@ data class UiState(
     val policyChecked: Set<String> = emptySet(),
     val policyLogs: List<PolicyLogEntry> = emptyList(),
     val policyUpdating: Set<String> = emptySet(),
+    val lockedPackages: Set<String> = emptySet(),
+    val confirmBeforeClear: Boolean = true,
+    val clearing: Boolean = false,
+    val memoryInfo: SystemMemory? = null,
+    val memoryHistory: List<MemorySample> = emptyList(),
+    val memoryApps: List<AppMemory> = emptyList(),
+    val memoryLoading: Boolean = false,
+    val memoryHasLoaded: Boolean = false,
+    val memoryAppsLoading: Boolean = false,
+    val memoryAppsHasLoaded: Boolean = false,
     val message: String? = null
 )
 
@@ -51,6 +65,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val appContext = application.applicationContext
     private val repository = AppRepository(appContext)
+    private val memoryRepository = MemoryRepository(appContext)
     private val policyRepository = BackgroundPolicyRepository(appContext)
     private val store = TaskStore.get(appContext)
     private val policyLogStore = PolicyLogStore.get(appContext)
@@ -60,6 +75,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         UiState(
             showSystemApps = preferences.getBoolean(KEY_SHOW_SYSTEM_APPS, true),
             confirmBeforeKill = preferences.getBoolean(KEY_CONFIRM_BEFORE_KILL, false),
+            lockedPackages = preferences.getStringSet(KEY_LOCKED_PACKAGES, emptySet()).orEmpty().toSet(),
+            confirmBeforeClear = preferences.getBoolean(KEY_CONFIRM_BEFORE_CLEAR, true),
             policyShowSystemApps = preferences.getBoolean(KEY_POLICY_SHOW_SYSTEM_APPS, false),
             policyHideChecked = preferences.getBoolean(KEY_POLICY_HIDE_CHECKED, false),
             policyChecked = preferences.getStringSet(KEY_POLICY_CHECKED, emptySet()).orEmpty()
@@ -68,6 +85,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     private var permissionGrantedBefore = false
+    private var memorySampling = false
+    private var lastMemoryAppsRefreshAt = 0L
+
+    @Volatile
+    private var foreground = true
 
     init {
         ShizukuManager.init(appContext)
@@ -93,6 +115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onResume() {
+        foreground = true
         _ui.update {
             it.copy(
                 tasks = store.getAll(),
@@ -105,6 +128,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ) {
             refreshPolicyApps()
         }
+        if (_ui.value.memoryHasLoaded) {
+            tickMemory()
+        }
+    }
+
+    fun onPause() {
+        foreground = false
     }
 
     fun requestShizukuPermission() {
@@ -146,6 +176,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshAll() {
         refreshApps()
         refreshPolicyApps()
+        sampleMemory()
+        refreshMemoryApps()
     }
 
     fun refreshPolicyApps() {
@@ -402,6 +434,144 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setLocked(packageName: String, locked: Boolean) {
+        val current = _ui.value.lockedPackages
+        val updated = if (locked) current + packageName else current - packageName
+        if (updated == current) return
+        preferences.edit().putStringSet(KEY_LOCKED_PACKAGES, HashSet(updated)).apply()
+        _ui.update { it.copy(lockedPackages = updated) }
+    }
+
+    fun setConfirmBeforeClear(confirm: Boolean) {
+        preferences.edit().putBoolean(KEY_CONFIRM_BEFORE_CLEAR, confirm).apply()
+        _ui.update { it.copy(confirmBeforeClear = confirm) }
+    }
+
+    /** Force-stops every app in [apps] sequentially and reports how many succeeded. */
+    fun clearBackground(apps: List<RunningApp>) {
+        if (apps.isEmpty() || _ui.value.clearing) return
+        _ui.update { it.copy(clearing = true) }
+        viewModelScope.launch {
+            var successCount = 0
+            val failed = ArrayList<String>()
+            var fatal: String? = null
+            withContext(Dispatchers.IO) {
+                try {
+                    if (!ShizukuShell.hasPermission()) {
+                        throw IllegalStateException("未获得 Shizuku 授权")
+                    }
+                    for (app in apps) {
+                        val result = runCatching {
+                            ShizukuShell.exec("am force-stop ${app.packageName}")
+                        }.getOrNull()
+                        if (result != null && result.success) {
+                            successCount++
+                        } else {
+                            failed.add(app.label)
+                        }
+                    }
+                } catch (t: Throwable) {
+                    fatal = t.message ?: "未知错误"
+                }
+            }
+            _ui.update {
+                it.copy(
+                    clearing = false,
+                    message = when {
+                        fatal != null -> "清理后台失败：$fatal"
+                        failed.isEmpty() -> "已清理 $successCount 个应用"
+                        successCount == 0 -> "清理失败：${failed.joinToString("、")}"
+                        else -> "已清理 $successCount 个，${failed.size} 个失败：${failed.joinToString("、")}"
+                    }
+                )
+            }
+            if (fatal == null && ShizukuShell.hasPermission()) {
+                delay(700L)
+                refreshApps()
+            }
+        }
+    }
+
+    /** Called periodically while the memory tab is visible. */
+    fun tickMemory() {
+        if (!foreground) return
+        sampleMemory()
+        val state = _ui.value
+        if (ShizukuManager.state.value.permissionGranted &&
+            !state.memoryAppsLoading &&
+            (!state.memoryAppsHasLoaded ||
+                System.currentTimeMillis() - lastMemoryAppsRefreshAt >= MEMORY_APPS_REFRESH_MS)
+        ) {
+            refreshMemoryApps()
+        }
+    }
+
+    fun sampleMemory() {
+        if (memorySampling) return
+        memorySampling = true
+        if (!_ui.value.memoryHasLoaded) {
+            _ui.update { it.copy(memoryLoading = true) }
+        }
+        viewModelScope.launch {
+            val info = runCatching {
+                withContext(Dispatchers.IO) { memoryRepository.loadSystemMemory() }
+            }.getOrNull()
+            _ui.update { state ->
+                if (info == null) {
+                    state.copy(memoryLoading = false, memoryHasLoaded = true)
+                } else {
+                    val sample = MemorySample(
+                        timestamp = System.currentTimeMillis(),
+                        usedBytes = info.usedBytes,
+                        availableBytes = info.availableBytes
+                    )
+                    state.copy(
+                        memoryInfo = info,
+                        memoryHistory = (state.memoryHistory + sample).takeLast(MAX_MEMORY_SAMPLES),
+                        memoryLoading = false,
+                        memoryHasLoaded = true
+                    )
+                }
+            }
+            memorySampling = false
+        }
+    }
+
+    fun refreshMemoryApps() {
+        if (!ShizukuManager.state.value.permissionGranted) {
+            _ui.update {
+                it.copy(memoryApps = emptyList(), memoryAppsLoading = false, memoryAppsHasLoaded = false)
+            }
+            return
+        }
+        if (_ui.value.memoryAppsLoading) return
+        lastMemoryAppsRefreshAt = System.currentTimeMillis()
+        _ui.update { it.copy(memoryAppsLoading = true) }
+        viewModelScope.launch {
+            val result = runCatching {
+                withContext(Dispatchers.IO) { memoryRepository.loadAppMemory() }
+            }
+            if (result.isSuccess) {
+                _ui.update {
+                    it.copy(
+                        memoryApps = result.getOrDefault(emptyList()),
+                        memoryAppsLoading = false,
+                        memoryAppsHasLoaded = true
+                    )
+                }
+            } else {
+                _ui.update {
+                    it.copy(
+                        memoryApps = emptyList(),
+                        memoryAppsLoading = false,
+                        memoryAppsHasLoaded = true,
+                        message = "读取应用内存占用失败：${result.exceptionOrNull()?.message ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
     fun killApp(app: RunningApp) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -488,9 +658,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val PREFS_NAME = "app_settings"
         private const val KEY_SHOW_SYSTEM_APPS = "show_system_apps"
         private const val KEY_CONFIRM_BEFORE_KILL = "confirm_before_kill"
+        private const val KEY_LOCKED_PACKAGES = "locked_packages"
+        private const val KEY_CONFIRM_BEFORE_CLEAR = "confirm_before_clear"
         private const val KEY_POLICY_SHOW_SYSTEM_APPS = "policy_show_system_apps"
         private const val KEY_POLICY_HIDE_CHECKED = "policy_hide_checked"
         private const val KEY_POLICY_CHECKED = "policy_checked"
+        private const val MEMORY_APPS_REFRESH_MS = 10_000L
+        private const val MAX_MEMORY_SAMPLES = 150
     }
 }
 
