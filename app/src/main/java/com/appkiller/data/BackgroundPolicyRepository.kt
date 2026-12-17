@@ -13,8 +13,11 @@ import com.appkiller.shizuku.ShizukuShell
  *
  * Background activity has three levels:
  *  - [BackgroundMode.DEFAULT]: `RUN_ANY_IN_BACKGROUND` = allow, not Doze whitelisted.
- *  - [BackgroundMode.RESTRICTED]: `RUN_ANY_IN_BACKGROUND` = ignore.
+ *  - [BackgroundMode.RESTRICTED]: `RUN_ANY_IN_BACKGROUND` = ignore + `restricted` standby bucket.
  *  - [BackgroundMode.UNRESTRICTED]: allow + membership in the Doze (deviceidle) whitelist.
+ *
+ * Both the current `RUN_ANY_IN_BACKGROUND` op and the legacy `RUN_IN_BACKGROUND` op are written
+ * best-effort: Settings' own BatteryUtils writes both, and ROMs differ in which one they read.
  *
  * Background data is the `restrict-background-blacklist` UID list, which only blocks background
  * mobile data; Wi-Fi and foreground traffic are unaffected.
@@ -65,6 +68,70 @@ class BackgroundPolicyRepository(private val context: Context) {
         )
     }
 
+    /**
+     * Loads every installed app and re-applies any persisted [desired] policy that no longer
+     * matches the live system state.
+     *
+     * Android moves an app out of the `restricted` standby bucket as soon as the user opens it,
+     * and some ROMs recompute background app-ops during their own cleanup. Without this pass a
+     * restriction set days ago silently stops working. Failures are reported in
+     * [PolicyLoadResult.restored] so the caller can log them without reverting the intent.
+     */
+    fun loadAndReconcile(desired: Map<String, DesiredPolicy>): PolicyLoadResult {
+        val apps = loadApps()
+        if (desired.isEmpty()) return PolicyLoadResult(apps, emptyList())
+        val byPackage = apps.associateBy { it.packageName }
+        val restored = ArrayList<PolicyDriftFix>()
+        val patched = HashMap<String, ManagedApp>()
+
+        for ((packageName, want) in desired) {
+            val app = byPackage[packageName] ?: continue
+            var mode = app.backgroundMode
+            var dataRestricted = app.backgroundDataRestricted
+
+            if (want.modeDrifted(mode)) {
+                val action = "自动恢复：" + when (want.backgroundMode) {
+                    BackgroundMode.RESTRICTED -> "限制后台活动"
+                    else -> "不限制后台"
+                }
+                val error = setBackgroundMode(packageName, want.backgroundMode)
+                if (error == null) {
+                    mode = want.backgroundMode
+                    restored += PolicyDriftFix(packageName, app.label, action, true, null)
+                } else {
+                    restored += PolicyDriftFix(packageName, app.label, action, false, error)
+                }
+            }
+
+            if (want.dataDrifted(dataRestricted)) {
+                val error = setBackgroundDataRestricted(app.uid, true)
+                if (error == null) {
+                    dataRestricted = true
+                    restored += PolicyDriftFix(
+                        packageName, app.label, "自动恢复：限制后台数据", true, null
+                    )
+                } else {
+                    restored += PolicyDriftFix(
+                        packageName, app.label, "自动恢复：限制后台数据", false, error
+                    )
+                }
+            }
+
+            if (mode != app.backgroundMode || dataRestricted != app.backgroundDataRestricted) {
+                patched[packageName] = app.copy(
+                    backgroundMode = mode,
+                    backgroundDataRestricted = dataRestricted
+                )
+            }
+        }
+
+        if (patched.isEmpty()) return PolicyLoadResult(apps, restored)
+        return PolicyLoadResult(
+            apps = apps.map { patched[it.packageName] ?: it },
+            restored = restored
+        )
+    }
+
     /** Returns null on success, or a human-readable error. */
     fun setBackgroundMode(packageName: String, mode: BackgroundMode): String? = when (mode) {
         BackgroundMode.RESTRICTED -> restrictBackground(packageName)
@@ -75,8 +142,9 @@ class BackgroundPolicyRepository(private val context: Context) {
     /**
      * Applies a background restriction through both channels the platform understands: the
      * `RUN_ANY_IN_BACKGROUND` app-op (what older Settings versions write) and the `restricted`
-     * standby bucket (what current Settings versions use). The app-op can be recomputed by the
-     * system, so the bucket is what keeps the restriction in place across restarts.
+     * standby bucket (what current Settings versions use). The Doze whitelist is cleared first:
+     * an allowlisted (EXEMPTED) app silently refuses the bucket write. Both channels can later be
+     * reset by the system, so [loadAndReconcile] re-applies them from the persisted intent.
      */
     private fun restrictBackground(packageName: String): String? {
         // Leaving the Doze whitelist is best effort: it must happen before the restricted bucket
@@ -131,18 +199,21 @@ class BackgroundPolicyRepository(private val context: Context) {
         return if (result.success) null else describe(result)
     }
 
+    /**
+     * Writes both the current and the legacy background op. The current op is what modern
+     * Settings reads; a few ROMs only honour the legacy name, and some tools (including older
+     * Settings versions) only write one of them. A missing op simply answers with an error.
+     */
     private fun setBackgroundOp(packageName: String, mode: String): String? {
         val primary = ShizukuShell.exec(
             "cmd appops set $packageName $BACKGROUND_OP $mode",
             COMMAND_TIMEOUT_MS
         )
-        if (primary.success) return null
-        // A few ROMs still only know the legacy op name.
-        val fallback = ShizukuShell.exec(
+        val legacy = ShizukuShell.exec(
             "cmd appops set $packageName $LEGACY_BACKGROUND_OP $mode",
             COMMAND_TIMEOUT_MS
         )
-        return if (fallback.success) null else describe(primary)
+        return if (primary.success || legacy.success) null else describe(primary)
     }
 
     private fun setUnrestricted(packageName: String, unrestricted: Boolean): String? {
@@ -158,6 +229,8 @@ class BackgroundPolicyRepository(private val context: Context) {
         val errors = mutableListOf<String>()
         var appOpsRead = false
         val restricted = mutableSetOf<String>()
+        // Query both op names: a restriction written by an older tool or a ROM's Settings may
+        // live on either one, so a successful read on the first op must not skip the second.
         for (op in listOf(BACKGROUND_OP, LEGACY_BACKGROUND_OP)) {
             var opRead = false
             // Some builds normalise `ignore` to `deny`, so both modes are queried.
@@ -170,10 +243,7 @@ class BackgroundPolicyRepository(private val context: Context) {
                     errors += describe(result)
                 }
             }
-            if (opRead) {
-                appOpsRead = true
-                break
-            }
+            if (opRead) appOpsRead = true
         }
         restricted += queryRestrictedBucketPackages()
 
@@ -235,13 +305,14 @@ class BackgroundPolicyRepository(private val context: Context) {
 
     /** Checks the app-op mode back through `appops get` to catch silently rejected writes. */
     private fun isBackgroundOpRestricted(packageName: String): Boolean {
+        var restricted = false
         for (op in listOf(BACKGROUND_OP, LEGACY_BACKGROUND_OP)) {
             val result = ShizukuShell.exec("cmd appops get $packageName $op", QUERY_TIMEOUT_MS)
             if (!result.success) continue
             val line = result.stdout.lineSequence().firstOrNull { it.contains(op) } ?: continue
-            return line.contains("ignore") || line.contains("deny")
+            if (line.contains("ignore") || line.contains("deny")) restricted = true
         }
-        return false
+        return restricted
     }
 
     private fun isRestrictedBucket(packageName: String): Boolean {

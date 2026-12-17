@@ -12,6 +12,8 @@ import com.appkiller.data.BackgroundPolicyRepository
 import com.appkiller.data.ManagedApp
 import com.appkiller.data.MemoryRepository
 import com.appkiller.data.MemorySample
+import com.appkiller.data.PolicyDriftFix
+import com.appkiller.data.PolicyIntentStore
 import com.appkiller.data.PolicyLogEntry
 import com.appkiller.data.PolicyLogStore
 import com.appkiller.data.RunningApp
@@ -48,6 +50,7 @@ data class UiState(
     val policyChecked: Set<String> = emptySet(),
     val policyLogs: List<PolicyLogEntry> = emptyList(),
     val policyUpdating: Set<String> = emptySet(),
+    val policyIntentCount: Int = 0,
     val lockedPackages: Set<String> = emptySet(),
     val confirmBeforeClear: Boolean = true,
     val clearing: Boolean = false,
@@ -69,6 +72,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val policyRepository = BackgroundPolicyRepository(appContext)
     private val store = TaskStore.get(appContext)
     private val policyLogStore = PolicyLogStore.get(appContext)
+    private val policyIntentStore = PolicyIntentStore.get(appContext)
     private val preferences = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _ui = MutableStateFlow(
@@ -79,7 +83,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             confirmBeforeClear = preferences.getBoolean(KEY_CONFIRM_BEFORE_CLEAR, true),
             policyShowSystemApps = preferences.getBoolean(KEY_POLICY_SHOW_SYSTEM_APPS, false),
             policyHideChecked = preferences.getBoolean(KEY_POLICY_HIDE_CHECKED, false),
-            policyChecked = preferences.getStringSet(KEY_POLICY_CHECKED, emptySet()).orEmpty()
+            policyChecked = preferences.getStringSet(KEY_POLICY_CHECKED, emptySet()).orEmpty(),
+            policyIntentCount = policyIntentStore.getAll().size
         )
     )
     val ui: StateFlow<UiState> = _ui.asStateFlow()
@@ -187,22 +192,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
+        if (_ui.value.policyLoading) return
         _ui.update { it.copy(policyLoading = true) }
         viewModelScope.launch {
+            val restored = ArrayList<PolicyDriftFix>()
+            var intentCount = _ui.value.policyIntentCount
             val result = runCatching {
-                withContext(Dispatchers.IO) { policyRepository.loadApps() }
+                withContext(Dispatchers.IO) {
+                    if (!ShizukuShell.hasPermission()) {
+                        throw IllegalStateException("未获得 Shizuku 授权")
+                    }
+                    val outcome = policyRepository.loadAndReconcile(policyIntentStore.getAll())
+                    val installed = outcome.apps.mapTo(HashSet()) { it.packageName }
+                    policyIntentStore.retainAll(installed)
+                    restored += outcome.restored
+                    intentCount = policyIntentStore.getAll().size
+                    outcome.apps
+                }
             }
             if (result.isSuccess) {
                 val apps = result.getOrDefault(emptyList())
                 val installed = apps.mapTo(HashSet()) { it.packageName }
                 val checked = _ui.value.policyChecked intersect installed
                 if (checked.size != _ui.value.policyChecked.size) persistChecked(checked)
+                if (restored.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    restored.forEach { fix ->
+                        policyLogStore.add(
+                            PolicyLogEntry(
+                                timestamp = now,
+                                packageName = fix.packageName,
+                                label = fix.label,
+                                action = fix.action,
+                                success = fix.success,
+                                detail = fix.detail
+                            )
+                        )
+                    }
+                    refreshPolicyLogs()
+                }
+                val okCount = restored.count { it.success }
+                val failCount = restored.size - okCount
+                val restoredMessage = when {
+                    restored.isEmpty() -> null
+                    failCount == 0 -> "已自动恢复 $okCount 项被系统重置的后台策略"
+                    okCount == 0 -> "$failCount 项被系统重置的后台策略恢复失败"
+                    else -> "已自动恢复 $okCount 项后台策略，$failCount 项失败"
+                }
                 _ui.update {
                     it.copy(
                         policyApps = apps,
                         policyChecked = checked,
+                        policyIntentCount = intentCount,
                         policyLoading = false,
-                        policyHasLoaded = true
+                        policyHasLoaded = true,
+                        message = restoredMessage ?: it.message
                     )
                 }
             } else {
@@ -247,12 +291,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updatePolicyApp(app.packageName) { it.copy(backgroundMode = mode) }
         _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
         viewModelScope.launch {
+            var intentCount = _ui.value.policyIntentCount
             val error = withContext(Dispatchers.IO) {
                 try {
                     if (!ShizukuShell.hasPermission()) {
                         throw IllegalStateException("未获得 Shizuku 授权")
                     }
-                    policyRepository.setBackgroundMode(app.packageName, mode)
+                    val opError = policyRepository.setBackgroundMode(app.packageName, mode)
+                    if (opError == null) {
+                        policyIntentStore.update(app.packageName) { it.copy(backgroundMode = mode) }
+                        intentCount = policyIntentStore.getAll().size
+                    }
+                    opError
                 } catch (t: Throwable) {
                     t.message ?: "未知错误"
                 }
@@ -261,6 +311,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update {
                     it.copy(
                         policyUpdating = it.policyUpdating - app.packageName,
+                        policyIntentCount = intentCount,
                         message = "${app.label}：后台活动${mode.label()}"
                     )
                 }
@@ -283,12 +334,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updatePolicyApp(app.packageName) { it.copy(backgroundDataRestricted = restricted) }
         _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
         viewModelScope.launch {
+            var intentCount = _ui.value.policyIntentCount
             val error = withContext(Dispatchers.IO) {
                 try {
                     if (!ShizukuShell.hasPermission()) {
                         throw IllegalStateException("未获得 Shizuku 授权")
                     }
-                    policyRepository.setBackgroundDataRestricted(app.uid, restricted)
+                    val opError = policyRepository.setBackgroundDataRestricted(app.uid, restricted)
+                    if (opError == null) {
+                        policyIntentStore.update(app.packageName) {
+                            it.copy(restrictBackgroundData = restricted)
+                        }
+                        intentCount = policyIntentStore.getAll().size
+                    }
+                    opError
                 } catch (t: Throwable) {
                     t.message ?: "未知错误"
                 }
@@ -298,6 +357,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update {
                     it.copy(
                         policyUpdating = it.policyUpdating - app.packageName,
+                        policyIntentCount = intentCount,
                         message = "${app.label}：已${if (restricted) "限制" else "允许"}后台移动数据"
                     )
                 }
@@ -315,6 +375,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Applies the two background switches from the detail dialog in one guarded operation. */
+    fun applyPolicyEdits(app: ManagedApp, mode: BackgroundMode, dataRestricted: Boolean) {
+        if (app.packageName in _ui.value.policyUpdating) return
+        val previousMode = app.backgroundMode
+        val previousData = app.backgroundDataRestricted
+        val modeChanged = previousMode != mode
+        val dataChanged = previousData != dataRestricted
+        if (!modeChanged && !dataChanged) return
+
+        updatePolicyApp(app.packageName) {
+            it.copy(backgroundMode = mode, backgroundDataRestricted = dataRestricted)
+        }
+        _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
+        viewModelScope.launch {
+            var intentCount = _ui.value.policyIntentCount
+            var modeOk = !modeChanged
+            var dataOk = !dataChanged
+            val errors = ArrayList<String>()
+            withContext(Dispatchers.IO) {
+                try {
+                    if (!ShizukuShell.hasPermission()) {
+                        throw IllegalStateException("未获得 Shizuku 授权")
+                    }
+                    if (modeChanged) {
+                        val opError = policyRepository.setBackgroundMode(app.packageName, mode)
+                        if (opError == null) {
+                            modeOk = true
+                            policyIntentStore.update(app.packageName) {
+                                it.copy(backgroundMode = mode)
+                            }
+                        } else {
+                            errors += "后台活动：$opError"
+                        }
+                    }
+                    if (dataChanged) {
+                        val dataError =
+                            policyRepository.setBackgroundDataRestricted(app.uid, dataRestricted)
+                        if (dataError == null) {
+                            dataOk = true
+                            policyIntentStore.update(app.packageName) {
+                                it.copy(restrictBackgroundData = dataRestricted)
+                            }
+                        } else {
+                            errors += "后台数据：$dataError"
+                        }
+                    }
+                    intentCount = policyIntentStore.getAll().size
+                } catch (t: Throwable) {
+                    errors += t.message ?: "未知错误"
+                }
+            }
+            updatePolicyApp(app.packageName) {
+                it.copy(
+                    backgroundMode = if (modeOk) mode else previousMode,
+                    backgroundDataRestricted = if (dataOk) dataRestricted else previousData
+                )
+            }
+            val attempted = ArrayList<String>()
+            if (modeChanged) attempted += "后台活动${mode.label()}"
+            if (dataChanged) attempted += if (dataRestricted) "限制后台数据" else "允许后台数据"
+            val action = attempted.joinToString("、")
+            if (errors.isEmpty()) {
+                _ui.update {
+                    it.copy(
+                        policyUpdating = it.policyUpdating - app.packageName,
+                        policyIntentCount = intentCount,
+                        message = "${app.label}：$action"
+                    )
+                }
+                addLog(app, action, true, null)
+            } else {
+                _ui.update {
+                    it.copy(
+                        policyUpdating = it.policyUpdating - app.packageName,
+                        policyIntentCount = intentCount,
+                        message = "修改 ${app.label} 失败：${errors.joinToString("；")}"
+                    )
+                }
+                addLog(app, action.ifEmpty { "后台策略" }, false, errors.joinToString("；"))
+            }
+        }
+    }
+
     fun setUnrestricted(app: ManagedApp) {
         if (app.packageName in _ui.value.policyUpdating) return
         val previousMode = app.backgroundMode
@@ -328,21 +471,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _ui.update { it.copy(policyUpdating = it.policyUpdating + app.packageName) }
         viewModelScope.launch {
+            var intentCount = _ui.value.policyIntentCount
             val error = withContext(Dispatchers.IO) {
                 try {
                     if (!ShizukuShell.hasPermission()) {
                         throw IllegalStateException("未获得 Shizuku 授权")
                     }
+                    val errors = ArrayList<String>()
                     if (previousMode != BackgroundMode.UNRESTRICTED) {
                         policyRepository.setBackgroundMode(
                             app.packageName,
                             BackgroundMode.UNRESTRICTED
-                        )
+                        )?.let { errors += it }
                     }
                     if (previousData) {
                         policyRepository.setBackgroundDataRestricted(app.uid, false)
+                            ?.let { errors += it }
                     }
-                    null
+                    if (errors.isEmpty()) {
+                        policyIntentStore.update(app.packageName) {
+                            it.copy(
+                                backgroundMode = BackgroundMode.UNRESTRICTED,
+                                restrictBackgroundData = false
+                            )
+                        }
+                        intentCount = policyIntentStore.getAll().size
+                        null
+                    } else {
+                        errors.joinToString("；")
+                    }
                 } catch (t: Throwable) {
                     t.message ?: "未知错误"
                 }
@@ -351,6 +508,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update {
                     it.copy(
                         policyUpdating = it.policyUpdating - app.packageName,
+                        policyIntentCount = intentCount,
                         message = "${app.label}：不限制后台"
                     )
                 }

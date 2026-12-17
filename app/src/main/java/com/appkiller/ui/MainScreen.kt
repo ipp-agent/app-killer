@@ -728,6 +728,7 @@ private fun PolicyTab(
                 )
                 Text(
                     "已限制 ${ui.policyApps.count { it.backgroundMode == BackgroundMode.RESTRICTED }} · " +
+                        "守护 ${ui.policyIntentCount} · " +
                         "${filteredApps.size}/${ui.policyApps.size}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -746,7 +747,7 @@ private fun PolicyTab(
                     .fillMaxWidth()
             ) {
                 when {
-                    ui.policyLoading -> Box(
+                    ui.policyLoading && ui.policyApps.isEmpty() -> Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
                     ) {
@@ -809,6 +810,8 @@ private fun PolicyTab(
                     "限制后台活动：应用不再持续在后台运行，但仍可能被推送等事件唤醒，可能影响通知与同步。\n\n" +
                         "限制后台数据：仅限制后台移动数据，Wi-Fi 与前台使用不受影响。\n\n" +
                         "「无限制」会把应用加入 Doze 白名单；「不限制后台」会同时恢复后台活动和后台数据。\n\n" +
+                        "策略守护：本应用会记住你设置的策略（当前守护 ${ui.policyIntentCount} 个应用）。" +
+                        "系统在你打开应用、重启或清理后台后可能重置这些限制，每次打开或刷新策略页时会自动校验并恢复，恢复记录会写入操作日志。\n\n" +
                         "修改系统应用前会再次确认。"
                 )
             },
@@ -1057,10 +1060,7 @@ private fun PolicyDetailHost(
         onDismiss = onDismiss,
         onApply = { mode, dataRestricted, isChecked ->
             onDismiss()
-            if (app.backgroundMode != mode) viewModel.setBackgroundMode(app, mode)
-            if (app.backgroundDataRestricted != dataRestricted) {
-                viewModel.setBackgroundData(app, dataRestricted)
-            }
+            viewModel.applyPolicyEdits(app, mode, dataRestricted)
             viewModel.setPolicyChecked(app, isChecked)
         },
         onStop = { force -> viewModel.stopPolicyApp(app, force) }
@@ -1512,10 +1512,15 @@ private fun AppRow(
             )
             Text(
                 text = if (app.memoryBytes > 0L) {
-                    "内存 ${formatBytes(app.memoryBytes)} · 进程数 ${app.processCount}"
+                    "内存 ${formatBytes(app.memoryBytes)}"
                 } else {
-                    "进程数 ${app.processCount}"
+                    "内存 —"
                 },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "进程数 ${app.processCount}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

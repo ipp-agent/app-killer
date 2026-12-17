@@ -19,6 +19,7 @@
   - 系统内存概览：已用 / 可用 / 空闲 / 缓存、总内存、交换分区、低内存阈值（来自 `/proc/meminfo`，无 Shizuku 时降级为 `ActivityManager.MemoryInfo`）；
   - 内存走势图：前台每 2 秒采样一次并绘制折线面积图（保留最近约 5 分钟），标出低内存阈值虚线；
   - 应用内存占用排行：按应用聚合 PSS（优先解析 `dumpsys meminfo` 的 `Total PSS by process:`，部分 ROM 不可用时回退 `smaps_rollup`），显示占比条、进程数与系统标记。
+- **策略守护（v3.0）**：在策略页设置的「限制后台活动 / 不限制后台 / 限制后台数据」会持久化保存。Android 在你打开被限制的应用时会把它的待机分组移回 active，部分 ROM 也会重算 AppOps，导致限制过一段时间后"失效"；本应用每次打开、刷新或进入策略页时都会把系统当前状态与已保存策略比对，自动重新应用被系统重置的限制，并在顶部提示「已自动恢复 N 项被系统重置的后台策略」，恢复记录写入操作日志。
 - **定时关闭**：
   - 单次：N 分钟后关闭（1 ～ 10080 分钟）；
   - 每天：指定 `HH:mm` 每天关闭；
@@ -117,6 +118,7 @@
 8. **管理定时任务**：切到"定时任务"标签页，可查看类型、包名、下次触发时间，点击 **取消** 删除任务并撤销闹钟。
 9. **精确闹钟权限（Android 12+）**：任务页或创建任务弹窗会提示，点击 **去授权** 跳转系统"闹钟和提醒"权限页。未授权时任务仍会执行，但可能延迟数分钟。
 10. **通知权限（Android 13+）**：首次启动会请求；拒绝后任务仍会执行，但看不到结果通知（不影响功能）。
+11. **后台策略**：切到"策略"标签页，可按应用开关「限制活动」「限制数据」或「不限制后台」；点「更多」可查看详情、停止 / 强制停止应用或跳转应用信息。顶部统计里的「守护 N」表示策略守护已记住策略的应用数。若系统重置了限制，下次打开或刷新时会自动恢复，可在说明弹窗 →「查看操作日志」里看到「自动恢复」记录；在策略页把应用改回「默认」并关闭「限制数据」即可解除守护。
 
 ---
 
@@ -132,6 +134,7 @@
 | 开机恢复 | `BootReceiver` 监听 `BOOT_COMPLETED` / `MY_PACKAGE_REPLACED` 重排全部任务 |
 | UI | 单 Activity + Compose：顶部状态卡 + 底部导航栏（运行中 / 内存 / 策略 / 定时任务），支持左右滑动切换页面；搜索、列表、创建任务对话框 |
 | 内存读取 | `/proc/meminfo` 解析系统内存；`dumpsys meminfo` 的 `Total PSS by process:` 计算进程 PSS（回退 `ps` + `grep -H '^Pss:' /proc/[0-9]*/smaps_rollup`），按包名聚合；纯解析逻辑在 `MemoryParsers` 中有 JVM 单元测试（CI 执行 `testDebugUnitTest`） |
+| 后台策略 | 限制活动：先移出 Doze 白名单 → 同时写入 `RUN_ANY_IN_BACKGROUND` 与旧版 `RUN_IN_BACKGROUND` 两个 AppOps（`ignore`）→ `am set-standby-bucket <pkg> restricted`；限制数据：`cmd netpolicy add restrict-background-blacklist <uid>`；策略意图持久化在 `PolicyIntentStore`（SharedPreferences JSON），加载策略列表时 `loadAndReconcile` 负责比对并自动恢复漂移 |
 
 ---
 
@@ -157,7 +160,15 @@ app-killer/
 │       │   │   ├── AppRepository.kt    # ps 解析 + PackageManager 映射
 │       │   │   ├── RunningApp.kt
 │       │   │   ├── ScheduledTask.kt
-│       │   │   └── TaskStore.kt        # SharedPreferences JSON 持久化
+│       │   │   ├── TaskStore.kt        # SharedPreferences JSON 持久化
+│       │   │   ├── MemoryParsers.kt    # 内存解析（纯 Kotlin，带 JVM 单测）
+│       │   │   ├── MemoryRepository.kt
+│       │   │   ├── MemoryModels.kt / MemoryFormat.kt
+│       │   │   ├── BackgroundPolicyRepository.kt # 后台策略读写 + 漂移恢复
+│       │   │   ├── DesiredPolicy.kt    # 用户策略意图与漂移判断（纯 Kotlin，带 JVM 单测）
+│       │   │   ├── PolicyIntent.kt     # 策略意图持久化（PolicyIntentStore）
+│       │   │   ├── PolicyLog.kt        # 后台策略操作日志
+│       │   │   └── ManagedApp.kt
 │       │   ├── notification/NotificationHelper.kt
 │       │   ├── shizuku/
 │       │   │   ├── ShizukuManager.kt   # binder 生命周期 + 权限状态
@@ -166,7 +177,8 @@ app-killer/
 │       │       ├── MainScreen.kt       # Compose UI
 │       │       ├── MainViewModel.kt
 │       │       └── theme/Theme.kt
-│       └── res/                        # 图标、主题、字符串
+│       ├── res/                        # 图标、主题、字符串
+│       └── test/java/com/appkiller/data/  # JVM 单元测试（MemoryParsersTest / DesiredPolicyTest）
 ├── build.gradle.kts
 ├── settings.gradle.kts
 ├── gradle.properties
@@ -204,6 +216,23 @@ app-killer/
 9. **未使用前台服务**：定时任务依赖 `BroadcastReceiver + goAsync()` 执行数秒级的强杀与通知；极端情况下（系统在广播处理期间杀进程）可能失败，但任务会保留/重排。
 10. **Shizuku API 版本**：使用 `13.0.0`（最后提供 `Shizuku.newProcess` 公开 API 的版本）；Shizuku 服务端向后兼容该 API。若未来升级到 API 14+，需改用 `transactRemote` / UserService 方案。
 11. **验证范围**：本工程在云端环境编写，未连接 Android 真机验证 Shizuku 实际授权、`am force-stop` 与定时触发行为；编译结果请查看仓库 Actions 页面（workflow 会构建 debug APK）。
+12. **后台限制仍可能被系统短暂重置**：打开被限制的应用时系统会把它移出 `restricted` 待机分组，部分 ROM 的省电策略也会重算 AppOps。"策略守护"会在每次打开应用、刷新或进入策略页时自动校验并恢复，但两次打开之间限制可能暂时失效；本应用不运行常驻前台服务。若直接在系统设置里改了同一应用的策略，下次校验时会被本应用记住的策略覆盖；要解除守护，请在策略页改回「默认」并关闭「限制数据」。
+13. **策略守护范围**：只覆盖通过本应用策略页设置且当前仍安装的应用；卸载应用后对应记录会被自动清理。
+
+---
+
+## 鸣谢
+
+本项目在实现过程中参考了以下开源项目与资料中的思路、命令用法或文档，在此致谢（仅借鉴思路与命令组合，未复制第三方源码；本项目保持 MIT 许可）：
+
+- [Shizuku](https://github.com/RikkaApps/Shizuku)（RikkaApps）—— 核心运行机制：以 ADB shell / root 身份执行 `ps`、`am force-stop`、`appops`、`deviceidle` 等命令，以及 `ShizukuProvider` 与权限授权模型。
+- [awesome-shizuku](https://github.com/timschneeb/awesome-shizuku)（timschneeb）—— Shizuku 生态项目索引，用于调研同类工具。
+- [MineApp](https://github.com/henry-97/MineApp)（henry-97）—— 后台限制实践：先移出 Doze 白名单再写入 `restricted` 待机分组（否则白名单应用处于 EXEMPTED，写入会静默失败）；打开应用会把待机分组重置回 active，因此每次刷新都要对被限制应用重新施加；同时写入多个后台 AppOps。
+- [BatteryWatch](https://github.com/FoxSoftware-code/BatteryWatch)（FoxSoftware-code）—— 通过 Shizuku 组合 `appops RUN_ANY_IN_BACKGROUND` + `am set-standby-bucket restricted` + `am force-stop` 做后台限制与强停的方案参考。
+- [AppOpsX](https://github.com/8enet/AppOpsX)（8enet）—— 不同系统版本下 `RUN_IN_BACKGROUND` / `RUN_ANY_IN_BACKGROUND` 的兼容处理思路。
+- [RunInBackgroundPermissionSetter](https://github.com/MrBIMC/RunInBackgroundPermissionSetter)（MrBIMC）—— `RUN_IN_BACKGROUND` AppOp 读写方式参考。
+- [Hail](https://github.com/aistra0528/Hail)（aistra0528）—— 应用冻结 / 停用 / 暂停等"按需停止应用"的功能与交互设计启发（本项目借鉴了"停止 / 强制停止"的产品思路）。
+- [Brevent（黑域）](https://github.com/brevent/Brevent)（brevent）—— 无 root 后台管控的产品思路启发。
 
 ---
 
